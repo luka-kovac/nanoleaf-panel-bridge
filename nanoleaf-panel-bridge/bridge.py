@@ -7,13 +7,15 @@ import signal
 import struct
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import paho.mqtt.client as mqtt
 import requests
 
+from management import Management
+from onboarding import RUNTIME
 from output import OutputWorker, Target
 from reporting import ReportingWorker
 
@@ -89,7 +91,7 @@ def load_addon_options() -> dict:
     return data
 
 
-ADDON_OPTIONS = load_addon_options()
+ADDON_OPTIONS = {**load_addon_options(), **RUNTIME}
 
 
 def config_value(option_name: str, env_name: str, default: Any = None, *, allow_empty: bool = False) -> Any:
@@ -204,11 +206,6 @@ USE_STREAMING = OUTPUT_MODE in {"stream", "udp", "extcontrol", "ext_control"}
 # Debug logging. Leave disabled for normal use to avoid repeated stream/global
 # state messages in the add-on log. Enable when diagnosing Nanoleaf/API issues.
 DEBUG_LOGGING = config_bool("debug_logging", "DEBUG_LOGGING", False)
-
-
-def debug_log(message: str):
-    if DEBUG_LOGGING:
-        print(message)
 
 
 RENDER_DEBOUNCE_SECONDS = config_float(
@@ -589,6 +586,13 @@ def scale_zone_brightness(zone: Zone, brightness: int | float) -> int:
     return bounded_int(scaled, minimum=0, maximum=zone.max_brightness)
 
 
+def percent(value):
+    number = float(value)
+    if not 0 <= number <= 100:
+        raise ValueError("Brightness percentage must be between 0 and 100")
+    return number
+
+
 def load_zones_from_options(valid_panel_ids: set[int]) -> List[Zone]:
     raw_zones = ADDON_OPTIONS.get("zones", [])
 
@@ -645,6 +649,11 @@ def load_zones_from_options(valid_panel_ids: set[int]) -> List[Zone]:
             item.get("max_brightness", item.get("brightness_max"))
         )
 
+        # Explicit percentage fields take precedence over the legacy mixed units.
+        if item.get("brightness_multiplier_percent") is not None:
+            brightness_multiplier = percent(item["brightness_multiplier_percent"]) / 100
+        if item.get("max_brightness_percent") is not None:
+            max_brightness = clamp(percent(item["max_brightness_percent"]) * 255 / 100)
         used_ids.add(zone_id)
         zones.append(
             Zone(
@@ -1044,6 +1053,13 @@ class NanoleafBridge:
         self.sparkle_multipliers: Dict[int, float] = {}
         self.sparkle_next_update = 0.0
 
+        self.management = Management(self, STATE_FILE, BASE_TOPIC, DISCOVERY_PREFIX, DEVICE_ID, {
+            "debug_logging": "ON" if DEBUG_LOGGING else "OFF",
+            "stream_fps": STREAM_FPS,
+            "brightness_limit": config_int("global_brightness_limit", "GLOBAL_BRIGHTNESS_LIMIT", 100, 1, 100),
+        })
+        self.management.configure_zones(self.zones)
+        self.output.period = 1 / self.management.values["stream_fps"]
         self.load_state()
 
         self.client = mqtt.Client(
@@ -1051,6 +1067,9 @@ class NanoleafBridge:
             client_id="nanoleaf_panel_bridge",
             protocol=mqtt.MQTTv5,
         )
+
+        if RUNTIME.get("mqtt_tls"):
+            self.client.tls_set()
 
         if MQTT_USER:
             self.client.username_pw_set(MQTT_USER, MQTT_PASS)
@@ -1076,6 +1095,7 @@ class NanoleafBridge:
 
         self.output.thread.start()
         self.reporting.thread.start()
+        self.management.thread.start()
         try:
             self.client.reconnect_delay_set(min_delay=1, max_delay=30)
             self.client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
@@ -1086,6 +1106,7 @@ class NanoleafBridge:
             self.shutdown()
 
     def shutdown(self):
+        self.management.close()
         self.output.close()
 
         with self.lock:
@@ -1117,6 +1138,7 @@ class NanoleafBridge:
 
         client.publish(f"{BASE_TOPIC}/status", "online", retain=True)
 
+        client.subscribe(f"{BASE_TOPIC}/control/+/set")
         client.subscribe(f"{BASE_TOPIC}/set")
         client.subscribe(f"{BASE_TOPIC}/panel/+/set")
         client.subscribe(f"{BASE_TOPIC}/zone/+/set")
@@ -1161,6 +1183,11 @@ class NanoleafBridge:
         topic = message.topic
         payload_raw = message.payload.decode("utf-8", errors="replace")
 
+        if topic.startswith(f"{BASE_TOPIC}/control/") and topic.endswith("/set"):
+            if not message.retain:
+                self.management.submit(topic.split("/")[-2], payload_raw.strip())
+            return
+
         if topic == "homeassistant/status" and payload_raw == "online":
             if ENABLE_NANOLEAF_EFFECTS:
                 self.refresh_effects(publish=False)
@@ -1183,6 +1210,8 @@ class NanoleafBridge:
 
         if not isinstance(payload, dict):
             return
+        if topic != f"{BASE_TOPIC}/brush/set":
+            self.management.command()
         try:
             if topic == f"{BASE_TOPIC}/set":
                 self.handle_whole_light_command(payload)
@@ -1357,7 +1386,8 @@ class NanoleafBridge:
     def publish_changes(self, panel_ids):
         with self.publish_lock:
             for panel_id in panel_ids:
-                self.publish_panel_state(panel_id)
+                if panel_id in self.state:
+                    self.publish_panel_state(panel_id)
             for zone in self.zones:
                 if self.zone_members[zone.zone_id].intersection(panel_ids):
                     self.publish_zone_state(zone)
@@ -1502,6 +1532,8 @@ class NanoleafBridge:
                 self.output.request(Target("power", on=False))
             else:
                 brightness = self.brightness_from_effect_payload(payload)
+                if brightness is not None:
+                    brightness = min(brightness, self.management.values["brightness_limit"])
                 self.active_effect = effect_name
                 self.device_power_on = True
                 if brightness is not None:
@@ -1579,6 +1611,7 @@ class NanoleafBridge:
             if on_value is not None:
                 self.device_power_on = on_value
             if brightness_value is not None:
+                brightness_value = min(brightness_value, self.management.values["brightness_limit"])
                 self.device_brightness = brightness_value
             elif pending:
                 brightness_value = pending.brightness
@@ -1586,7 +1619,7 @@ class NanoleafBridge:
 
         self.publish_all_states()
 
-        debug_log(
+        self.debug_log(
             "Handled All Panels global command while native effect is active: "
             f"effect={active_effect}, on={on_value}, brightness={brightness_value}"
         )
@@ -1718,7 +1751,28 @@ class NanoleafBridge:
     # Nanoleaf global state
     # ----------------------------
 
-    def get_global_nanoleaf_state(self) -> dict:
+    def debug_log(self, message):
+        if self.management.values["debug_logging"] == "ON":
+            print(message)
+
+    def probe_if_needed(self):
+        if not SYNC_GLOBAL_STATE or self.output.pending or self.output.retry:
+            try:
+                self.get_global_nanoleaf_state()
+            except (requests.RequestException, ValueError, OSError):
+                pass
+
+    def get_global_nanoleaf_state(self):
+        started = time.monotonic()
+        try:
+            state = self.read_controller_state()
+        except (requests.RequestException, ValueError, OSError) as exc:
+            self.management.record(False, error=f"Controller: {type(exc).__name__}")
+            raise
+        self.management.record(True, round((time.monotonic() - started) * 1000, 1))
+        return state
+
+    def read_controller_state(self) -> dict:
         response = requests.get(
             f"{NANOLEAF_BASE_URL}/state",
             timeout=10,
@@ -1753,7 +1807,7 @@ class NanoleafBridge:
 
         if brightness is not None:
             payload["brightness"] = {
-                "value": bounded_int(brightness, minimum=1, maximum=100)
+                "value": bounded_int(brightness, minimum=1, maximum=self.management.values["brightness_limit"])
             }
 
         if not payload:
@@ -1767,11 +1821,11 @@ class NanoleafBridge:
 
         if not response.ok:
             print(
-                f"Nanoleaf global state error {response.status_code}: {response.text}"
+                f"Nanoleaf global state error {response.status_code}"
             )
             response.raise_for_status()
 
-        debug_log(f"Updated Nanoleaf global state: on={on}, brightness={brightness}")
+        self.debug_log(f"Updated Nanoleaf global state: on={on}, brightness={brightness}")
 
     def refresh_global_state(self, publish: bool = True):
         with self.lock:
@@ -1875,7 +1929,7 @@ class NanoleafBridge:
             effects = self.get_nanoleaf_effects()
         except Exception as exc:
             print(f"Could not load Nanoleaf effects: {type(exc).__name__}")
-            effects = []
+            return False
 
         with self.lock:
             self.effects = effects
@@ -1923,7 +1977,7 @@ class NanoleafBridge:
 
         if not response.ok:
             print(
-                f"Nanoleaf requestAll effects error {response.status_code}: {response.text}"
+                f"Nanoleaf requestAll effects error {response.status_code}"
             )
             response.raise_for_status()
 
@@ -2023,11 +2077,95 @@ class NanoleafBridge:
 
         if not response.ok:
             print(
-                f"Nanoleaf select effect error {response.status_code}: {response.text}"
+                f"Nanoleaf select effect error {response.status_code}"
             )
             response.raise_for_status()
 
-        debug_log(f"Selected Nanoleaf effect: {effect_name}")
+        self.debug_log(f"Selected Nanoleaf effect: {effect_name}")
+
+    def change_zone_multiplier(self, zone_id, value):
+        with self.lock:
+            zone = self.zones_by_id[zone_id]
+            previous = zone.brightness_multiplier
+            requested = self.zone_requests.get(zone_id)
+            zone.brightness_multiplier = value / 100
+            for i in zone.panel_ids:
+                panel = self.state[i]
+                raw = requested
+                if raw is None:
+                    raw = clamp(panel["brightness"] / previous) if previous else 255
+                panel["brightness"] = scale_zone_brightness(zone, raw)
+            for other in self.zones:
+                if other != zone and self.zone_members[other.zone_id].intersection(zone.panel_ids):
+                    self.zone_requests.pop(other.zone_id, None)
+            if self.device_power_on and not self.active_effect and self.any_desired_panel_on():
+                self.schedule_render()
+            self.reporting.changed_panels(zone.panel_ids, urgent=True)
+        self.publish_zone_attributes(zone)
+        self.publish_layout_json()
+
+    def apply_setting(self, key, value):
+        if key.startswith("scale_"):
+            self.change_zone_multiplier(key[6:], value)
+            return
+        with self.lock:
+            if key == "stream_fps":
+                self.output.period = 1 / value
+                if self.output.target and self.output.target.mode == "stream" and not self.output.retry:
+                    self.output.deadline = min(self.output.deadline, time.monotonic() + self.output.period)
+                    self.output.condition.notify()
+            elif key == "brightness_limit" and self.device_power_on is True:
+                target = self.output.target
+                if target and target.mode in ("stream", "rest"):
+                    brightness = min(self.global_brightness_for_render() or self.remembered_nanoleaf_brightness(), value)
+                    self.output.request(replace(target, brightness=brightness))
+                elif self.device_brightness and self.device_brightness > value:
+                    self.output.request(replace(target, brightness=value) if target else Target("limit", brightness=value))
+                else:
+                    return
+                self.device_brightness = min(value, self.output.target.brightness or value)
+        if key == "brightness_limit":
+            self.publish_all_states()
+
+    def maintenance(self, key):
+        if key == "restart":
+            with self.lock:
+                target = self.output.target
+                if target and target.mode == "stream" and self.device_power_on is True:
+                    self.output.request(None)
+                    self.output.request(target)
+        elif key == "refresh":
+            self.refresh_effects()
+        elif key == "rediscover":
+            panels = get_panel_layout()
+            ids = [p.panel_id for p in panels]
+            if len(ids) != len(set(ids)):
+                raise ValueError("Duplicate panel IDs")
+            zones = load_zones_from_options(set(ids))
+            with self.publish_lock, self.lock:
+                if self.output.closed:
+                    return
+                removed = set(self.panel_ids) - set(ids)
+                self.panels, self.panel_ids = panels, ids
+                self.state = {i: self.state.get(i, default_panel_state()) for i in ids}
+                self.zones = zones
+                self.management.configure_zones(zones)
+                self.zones_by_id = {z.zone_id: z for z in zones}
+                self.zone_members = {z.zone_id: set(z.panel_ids) for z in zones}
+                self.zone_requests = {key: val for key, val in self.zone_requests.items()
+                                      if key in self.zones_by_id and all(
+                                          self.state[i]["brightness"] == scale_zone_brightness(self.zones_by_id[key], val)
+                                          for i in self.zone_members[key])}
+                self.reporting.changed.difference_update(removed)
+                self.reporting.changed_panels(ids, urgent=True)
+                if self.output.target and self.output.target.mode in ("stream", "rest"):
+                    self.schedule_render()
+            for i in removed:
+                self.client.publish(f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_panel_{i}/config", "", retain=True)
+            self.cleanup_removed_zones()
+            self.publish_discovery()
+            self.publish_layout_json()
+            self.publish_all_states()
 
     def schedule_render(self):
         with self.lock:
@@ -2040,6 +2178,8 @@ class NanoleafBridge:
                 return
             on = True if FORCE_GLOBAL_ON_ON_RENDER or self.device_power_on is False else None
             brightness = self.global_brightness_for_render()
+            if brightness is not None:
+                brightness = min(brightness, self.management.values["brightness_limit"])
             self.device_power_on = True
             if brightness is not None:
                 self.device_brightness = brightness
@@ -2053,9 +2193,9 @@ class NanoleafBridge:
         return self.apply_bridge_effect_to_snapshot(snapshot)
 
     def render_to_nanoleaf_rest(self, state_source: Dict[int, dict]):
-        parts = [str(len(self.panel_ids))]
+        parts = [str(len(state_source))]
 
-        for panel_id in self.panel_ids:
+        for panel_id in state_source:
             state = normalise_panel_state(state_source[panel_id])
 
             if state["state"] != "ON":
@@ -2105,10 +2245,10 @@ class NanoleafBridge:
         )
 
         if not response.ok:
-            print(f"Nanoleaf effect error {response.status_code}: {response.text}")
+            print(f"Nanoleaf effect error {response.status_code}")
             response.raise_for_status()
 
-        debug_log(f"Rendered {len(self.panel_ids)} panels via REST")
+        self.debug_log(f"Rendered {len(self.panel_ids)} panels via REST")
 
     def enable_extcontrol(self):
         payload = {
@@ -2140,10 +2280,10 @@ class NanoleafBridge:
             )
 
         if not response.ok:
-            print(f"Nanoleaf extControl error {response.status_code}: {response.text}")
+            print(f"Nanoleaf extControl error {response.status_code}")
             response.raise_for_status()
 
-        debug_log("Enabled Nanoleaf extControl mode")
+        self.debug_log("Enabled Nanoleaf extControl mode")
 
     def apply_bridge_effect_to_snapshot(
         self,
@@ -2243,9 +2383,9 @@ class NanoleafBridge:
     def build_extcontrol_packet(self, state_snapshot: Dict[int, dict]) -> bytes:
         packet = bytearray()
 
-        packet += struct.pack(">H", len(self.panel_ids))
+        packet += struct.pack(">H", len(state_snapshot))
 
-        for panel_id in self.panel_ids:
+        for panel_id in state_snapshot:
             state = normalise_panel_state(state_snapshot[panel_id])
 
             if state["state"] != "ON":
@@ -2536,6 +2676,8 @@ class NanoleafBridge:
                 if (isinstance(topic, str)
                         and topic.startswith(f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_zone_")
                         and topic.endswith("/config")):
+                    zone_id = topic.removeprefix(f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_zone_").removesuffix("/config")
+                    self.client.publish(f"{DISCOVERY_PREFIX}/number/{DEVICE_ID}_bridge_scale_{zone_id}/config", "", retain=True)
                     result = self.client.publish(topic, "", qos=1, retain=True)
                     if result.rc != mqtt.MQTT_ERR_SUCCESS:
                         return
@@ -2545,6 +2687,22 @@ class NanoleafBridge:
                 temp.replace(path)
         except (OSError, ValueError, TypeError) as exc:
             print(f"Could not reconcile zone discovery: {exc}")
+
+    def publish_zone_attributes(self, zone):
+        attrs = {
+            "zone_id": zone.zone_id,
+            "panel_ids": zone.panel_ids,
+            "panel_count": len(zone.panel_ids),
+            "brightness_multiplier": zone.brightness_multiplier,
+            "max_brightness": zone.max_brightness,
+            "effective_max_brightness": zone_effective_max_brightness(zone),
+        }
+
+        self.client.publish(
+            f"{BASE_TOPIC}/zone/{zone.zone_id}/attributes",
+            json.dumps(attrs),
+            retain=True,
+        )
 
     def publish_discovery(self):
         device = {
@@ -2651,20 +2809,7 @@ class NanoleafBridge:
                 retain=True,
             )
 
-            attrs = {
-                "zone_id": zone.zone_id,
-                "panel_ids": zone.panel_ids,
-                "panel_count": len(zone.panel_ids),
-                "brightness_multiplier": zone.brightness_multiplier,
-                "max_brightness": zone.max_brightness,
-                "effective_max_brightness": zone_effective_max_brightness(zone),
-            }
-
-            self.client.publish(
-                f"{BASE_TOPIC}/zone/{zone.zone_id}/attributes",
-                json.dumps(attrs),
-                retain=True,
-            )
+            self.publish_zone_attributes(zone)
 
         layout_sensor_config = {
             "name": "Layout",
@@ -2738,6 +2883,7 @@ class NanoleafBridge:
                 retain=True,
             )
 
+        self.management.discovery(device)
         self.publish_global_attributes(force=True)
 
         print(
@@ -3003,9 +3149,10 @@ class NanoleafBridge:
                 "nanoleaf_global_power": self.device_power_on,
                 "nanoleaf_global_brightness": self.device_brightness,
                 "output_mode": OUTPUT_MODE,
-                "debug_logging": DEBUG_LOGGING,
+                "debug_logging": self.management.values["debug_logging"] == "ON",
                 "use_streaming": USE_STREAMING,
-                "stream_fps": STREAM_FPS,
+                "stream_fps": self.management.values["stream_fps"],
+                "global_brightness_limit": self.management.values["brightness_limit"],
                 "stream_transition_time_default": STREAM_TRANSITION_TIME,
                 "extcontrol_port": EXTCONTROL_PORT,
                 "force_global_on_on_render": FORCE_GLOBAL_ON_ON_RENDER,
@@ -3063,13 +3210,15 @@ class NanoleafBridge:
 # ----------------------------
 
 
-def main():
+def main(setup=None):
     delay = 1
     while True:
         try:
             panels = get_panel_layout()
             break
         except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
+            if setup:
+                setup.message = "Controller unavailable. Check its address, token and network. Retrying…"
             print(f"Panel discovery failed ({type(exc).__name__}), retry in {delay}s")
             time.sleep(delay)
             delay = min(30, delay * 2)
@@ -3096,6 +3245,9 @@ def main():
         print("No configured zones; only All Panels and individual panel lights will be exposed")
 
     bridge = NanoleafBridge(panels, zones=zones)
+    if setup:
+        setup.bridge = bridge
+        setup.message = "Connecting to MQTT"
 
     def terminate(signum, frame):
         raise KeyboardInterrupt

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Nanoleaf Panel Bridge</title>
+    <link rel="stylesheet" href="style.css">
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header><img src="icon.png" alt="" width="56" height="56"><div><h1>Nanoleaf Panel Bridge</h1><div id="subtitle">Connecting…</div></div><span id="version"></span></header>
+      <div id="notice" aria-live="polite"></div>
+      <section id="setup" hidden>
+        <h2>Pair your Shapes</h2>
+        <p>Choose the controller on your network or enter its local IP address.</p>
+        <div id="choices"></div>
+        <div
+          class="line"><input id="address" aria-label="Controller IPv4 address" placeholder="192.168.1.42" inputmode="decimal" autocomplete="off"><button id="scan">Search again</button></div>
+        <p>Hold the controller’s power button for <strong>5–7 seconds</strong> until the LED flashes. Select Pair within 30 seconds.</p>
+        <button class="primary" id="pair">Pair controller</button>
+      </section>
+      <div id="dashboard" hidden>
+        <section class="summary">
+          <div><span>Control mode</span><b id="mode"></b></div>
+          <div><span>Controller</span><b id="controller"></b></div>
+          <div><span>MQTT</span><b id="mqtt"></b></div>
+        </section>
+        <section>
+          <h2>Output</h2>
+          <div id="basic"></div>
+        </section>
+        <section id="zoneSection">
+          <h2>Zone brightness</h2>
+          <p>Set the share of requested brightness sent to each zone. Changes apply to its panels immediately.</p>
+          <div id="zones"></div>
+        </section>
+        <section>
+          <details>
+            <summary>Advanced</summary>
+            <div id="advanced"></div>
+            <div id="actions"></div>
+            <p>Restart stream only affects an active stream. Rediscover panels after changing the physical layout.</p>
+            <h3>Diagnostics</h3>
+            <dl id="metrics"></dl>
+          </details>
+        </section>
+        <footer>Changes are saved automatically. Edit zone membership and other startup options in the app’s Configuration tab.</footer>
+      </div>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,137 @@
+configuration:
+  nanoleaf_ip:
+    name: Controller address
+    description: Leave blank to discover and pair a controller in the web interface. Enter a fixed IPv4 address for manual setup.
+  nanoleaf_token:
+    name: Nanoleaf API token
+    description: Leave blank for guided pairing. A manual token requires a controller address and takes priority over saved pairing.
+  mqtt_host:
+    name: MQTT broker
+    description: Use auto to obtain connection details from Supervisor or enter the host of your own MQTT broker.
+  mqtt_port:
+    name: MQTT port
+    description: Used with a manually configured broker. The usual unencrypted port is 1883.
+  mqtt_user:
+    name: MQTT username
+    description: Leave blank when using automatic broker configuration.
+  mqtt_password:
+    name: MQTT password
+    description: Leave blank when using automatic broker configuration.
+  output_mode:
+    name: Panel output
+    description: Choose stream for Hue Sync and moving effects. REST sends static frames.
+  stream_fps:
+    name: Streaming rate
+    description: Frames per second from 1 to 60. Start with 25. You can adjust this live.
+  stream_transition_time:
+    name: Panel transition
+    description: Raw transition value for the controller. Use 0 for immediate changes or 1 for light smoothing.
+  render_on_startup:
+    name: Restore panels on startup
+    description: Render the saved frame on the first connection if the controller is on. Leave off to preserve the current scene.
+  debug_logging:
+    name: Debug logging
+    description: Log extra device commands for troubleshooting. You can also change this live.
+  global_brightness_value:
+    name: Controller brightness
+    description: Target brightness from 1 to 100 percent for normal panel output.
+  global_brightness_limit:
+    name: Global brightness limit
+    description: Maximum brightness percentage sent by the bridge. Use 100 to leave output unrestricted.
+  remember_effect_brightness:
+    name: Remember scene brightness
+    description: Keep the last known controller brightness when changing effects.
+  sync_global_state:
+    name: Synchronise controller state
+    description: Follow changes to power, brightness and native scenes. Disabling this leaves connectivity checks active.
+  global_sync_interval_seconds:
+    name: Controller polling interval
+    description: Seconds between controller state checks. Default is 5.
+  enable_bridge_effects:
+    name: Bridge effects
+    description: Include the animated Sparkle effect in All Panels.
+  sparkle_effect_name:
+    name: Sparkle display name
+    description: Name shown in the effects list.
+  sparkle_interval_seconds:
+    name: Legacy sparkle interval
+    description: Retained for compatibility. Use movement speed for the continuous animation.
+  sparkle_min_multiplier:
+    name: Sparkle minimum
+    description: Lowest fraction of panel brightness, from 0 to 1.
+  sparkle_max_multiplier:
+    name: Sparkle maximum
+    description: Highest fraction of panel brightness, from 0 to 1.
+  sparkle_smoothing:
+    name: Legacy sparkle smoothing
+    description: Retained for compatibility with older configurations.
+  sparkle_blaze_speed:
+    name: Sparkle movement speed
+    description: Controls how quickly the brightness waves travel. Default is 0.45.
+  sparkle_blaze_spatial_scale:
+    name: Sparkle spatial scale
+    description: Higher values create more variation between nearby panels.
+  sparkle_blaze_secondary_amount:
+    name: Secondary wave strength
+    description: Amount of additional motion from 0 to 1.
+  enable_layout_preview:
+    name: Panel preview
+    description: Publish an SVG image showing the panel layout and colours.
+  layout_preview_debounce_seconds:
+    name: Preview delay
+    description: Seconds to wait before updating the preview. Rapid input is batched automatically.
+  layout_preview_padding:
+    name: Preview padding
+    description: Margin around the complete layout.
+  layout_preview_panel_radius_multiplier:
+    name: Panel size
+    description: Larger values reduce gaps between panels in the preview and painter.
+  layout_preview_min_panel_radius:
+    name: Minimum panel radius
+    description: Minimum size of the panel polygons in layout units.
+  layout_preview_labels:
+    name: Show panel IDs
+    description: Display panel numbers on the preview image.
+  layout_preview_background:
+    name: Preview background
+    description: Background colour in hexadecimal RGB.
+  layout_preview_stroke:
+    name: Panel outlines
+    description: Outline colour in hexadecimal RGB.
+  enable_painter_brush:
+    name: Painter brush
+    description: Expose a separate light to choose a colour for the dashboard card.
+  painter_brush_name:
+    name: Brush name
+    description: Display name of the brush light.
+  painter_brush_default_brightness:
+    name: Initial brush brightness
+    description: Home Assistant brightness from 1 to 255.
+  painter_brush_default_color:
+    name: Initial brush colour
+    description: Hexadecimal RGB colour for the brush.
+  zones:
+    name: Panel zones
+    description: Define each zone with an ID, name and panel IDs. Use percentage fields for new zones. The web interface adjusts each multiplier live.
+    fields:
+      id:
+        name: Zone ID
+        description: Use a stable, unique name with lowercase letters and underscores.
+      name:
+        name: Display name
+        description: Name of the zone light in Home Assistant.
+      panels:
+        name: Panel IDs
+        description: Use IDs from the layout preview.
+      brightness_multiplier_percent:
+        name: Brightness multiplier (%)
+        description: 70 applies 70 percent of the requested brightness.
+      max_brightness_percent:
+        name: Maximum brightness (%)
+        description: Cap the scaled output. 100 allows full brightness.
+      brightness_multiplier:
+        name: Legacy multiplier
+        description: Older configurations use a fraction such as 0.7.
+      max_brightness:
+        name: Legacy brightness cap
+        description: Retained for existing zones. Use the percentage field for new zones.

@@ -1,0 +1,29 @@
+name: Bridge checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r nanoleaf-panel-bridge/requirements.txt mqttools==0.50.0 PyYAML
+      - run: python -m unittest discover -s tests -v
+      - run: python tests/loopback.py
+      - run: docker build --tag nanoleaf-panel-bridge:test nanoleaf-panel-bridge
+      - name: Check packaged modules and web interface
+        run: |
+          docker run --rm -i --network none --entrypoint python \
+            -e NANOLEAF_IP=192.0.2.2 -e NANOLEAF_TOKEN=test nanoleaf-panel-bridge:test - <<'PY'
+          import bridge, launch, management, onboarding, waitress, zeroconf
+          from pathlib import Path
+          assert all(Path(name).is_file() for name in ("index.html", "app.js", "style.css", "icon.png"))
+          assert not onboarding.Setup({}, Path("/data")).ready.is_set()
+          print(management.VERSION)
+          PY

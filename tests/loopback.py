@@ -117,6 +117,25 @@ async def exercise(directory, controller, port, receiver, udp_port):
         assert json.loads(state.read_text())["1"]["color"]["r"] == 249
         send("zone/top/set", state="ON", brightness=200, color={"r": 255, "g": 255, "b": 255})
         await until(lambda: frames[-1][1][4:7] == bytes([140] * 3))
+        diagnostics = []
+        async with asyncio.timeout(3):
+            while True:
+                message = await client.messages.get()
+                if message.topic == f"{TOPIC}/diagnostics":
+                    sample = json.loads(message.message)
+                    diagnostics.append(sample)
+                    if sample["mode"] == "Entertainment" and sample["fps"] >= 18:
+                        break
+        print(
+            f"Stream diagnostics: {diagnostics[-1]['fps']} fps, {diagnostics[-1]['commands']} commands/s"
+        )
+        client.publish(mqttools.Message(f"{TOPIC}/control/scale_top/set", b"40"))
+        await until(lambda: frames[-1][1][4:7] == bytes([80] * 3))
+        client.publish(mqttools.Message(f"{TOPIC}/control/stream_fps/set", b"12"))
+        await asyncio.sleep(0.2)
+        count = len(frames)
+        await asyncio.sleep(1)
+        assert 9 <= len(frames) - count <= 15
         send("zone/top/set", state="OFF", brightness=150)
         await until(lambda: not controller.power)
         send("set", state="ON", effect="Aurora")

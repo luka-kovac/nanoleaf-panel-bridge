@@ -178,7 +178,11 @@ class BridgeTest(unittest.TestCase):
         self.bridge.zones = self.zones[:1]
         self.bridge.client.publish.return_value.rc = 0
         self.bridge.cleanup_removed_zones()
-        self.bridge.client.publish.assert_called_once_with(
+        self.assertEqual(self.bridge.client.publish.call_count, 2)
+        self.bridge.client.publish.assert_any_call(
+            f"{b.DISCOVERY_PREFIX}/number/{b.DEVICE_ID}_bridge_scale_bottom/config", "", retain=True
+        )
+        self.bridge.client.publish.assert_any_call(
             f"{b.DISCOVERY_PREFIX}/light/{b.DEVICE_ID}_zone_bottom/config", "", qos=1, retain=True
         )
 
@@ -335,3 +339,159 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.state[1]["brightness"], 169)
         self.assertEqual(self.bridge.bridge_effect, b.SPARKLE_EFFECT_NAME)
         self.assertTrue(self.bridge.sparkle_multipliers)
+
+    def test_extended_stream_and_repeated_restore(self):
+        # Simulate an hour of active sessions with controller renewals and idle gaps.
+        self.socket.sendto = lambda *args: None
+        for i in range(120):
+            self.clock.return_value = 30 * i
+            self.bridge.handle_zone_command("top", {"brightness": 200})
+            self.out.step()
+            for level in (80, 220, 100, 200):
+                self.clock.return_value += 0.05
+                self.bridge.handle_zone_command("top", {"brightness": level})
+                self.out.step()
+            self.clock.return_value += 1
+            self.bridge.reporting.flush()
+            self.assertEqual(self.bridge.state[1]["brightness"], 140)
+            self.assertEqual(self.bridge.zone_requests["top"], 200)
+            self.assertIsNone(self.bridge.reporting.save_at)
+        self.assertEqual(self.out.generation, 1)
+        self.assertGreaterEqual(self.put.call_count, 120)
+
+    def test_recovery_preserves_failed_effect_refresh(self):
+        self.bridge.get_nanoleaf_effects = Mock(side_effect=b.requests.Timeout())
+        self.bridge.refresh_effects(publish=False)
+        self.assertEqual(self.bridge.effects, ["Aurora"])
+
+    def test_diagnostics_disabled_but_controls_enabled(self):
+        self.bridge.publish_discovery()
+        configs = [
+            json.loads(c.args[1])
+            for c in self.bridge.client.publish.call_args_list
+            if c.args[0].endswith("/config")
+        ]
+        diagnostics = [c for c in configs if c.get("entity_category") == "diagnostic"]
+        controls = [c for c in configs if c.get("entity_category") == "config"]
+        self.assertEqual(len(diagnostics), 9)
+        self.assertTrue(all(c["enabled_by_default"] is False for c in diagnostics))
+        self.assertGreaterEqual(len(controls), 6)
+        self.assertTrue(all(c.get("enabled_by_default", True) for c in controls))
+        self.assertTrue(all(c["command_topic"].endswith("/set") for c in controls))
+        self.assertEqual(len(configs), len({c["unique_id"] for c in configs}))
+
+    def test_diagnostic_rates_and_recovery(self):
+        manager = self.bridge.management
+        for i in range(125):
+            self.clock.return_value = i / 25
+            self.bridge.on_message(
+                None, None, Mock(topic=f"{b.BASE_TOPIC}/panel/1/set", payload=b'{"brightness":42}')
+            )
+            manager.frame()
+        self.clock.return_value = 4.999
+        stats = manager.snapshot()
+        self.assertEqual(stats["mode"], "Entertainment")
+        self.assertAlmostEqual(stats["fps"], 25, places=1)
+        self.assertAlmostEqual(stats["commands"], 25, places=1)
+        self.get.side_effect = b.requests.Timeout("URL contains private details")
+        self.bridge.refresh_global_state = Mock()
+        with self.assertRaises(b.requests.Timeout):
+            self.bridge.get_global_nanoleaf_state()
+        self.assertEqual(manager.snapshot()["controller"], "OFF")
+        self.assertNotIn("private", manager.snapshot()["error"])
+        manager.record(True, 17)
+        manager.record(True, 11)
+        self.assertEqual(manager.snapshot()["recoveries"], 1)
+        self.assertEqual(manager.snapshot()["latency"], 11)
+        self.clock.return_value = 12
+        self.assertEqual(manager.snapshot()["fps"], 0)
+
+    def test_safe_controls_persistence_and_limits(self):
+        m = self.bridge.management
+        self.assertFalse(m.submit("stream_fps", "100"))
+        self.assertFalse(m.submit("brightness_limit", "nan"))
+        self.bridge.on_message(
+            None,
+            None,
+            Mock(topic=f"{b.BASE_TOPIC}/control/restart/set", payload=b"PRESS", retain=True),
+        )
+        self.assertTrue(m.tasks.empty())
+        m.apply("restart", "PRESS")
+        m.apply("stream_fps", "40")
+        m.apply("brightness_limit", "53")
+        m.apply("debug_logging", "ON")
+        self.assertIsNone(self.out.target)
+        other = self.make_bridge()
+        self.assertEqual(other.output.period, 1 / 40)
+        self.assertEqual(other.management.values["debug_logging"], "ON")
+        self.bridge.handle_panel_command(1, {"brightness": 255})
+        self.out.step()
+        self.assertEqual(self.put.call_args_list[0].kwargs["json"]["brightness"]["value"], 53)
+        self.bridge.handle_whole_light_command({"effect": "Aurora", "brightness": 255})
+        self.out.step()
+        m.apply("restart", "PRESS")
+        self.assertIsNone(self.out.target)
+        self.assertEqual(self.bridge.device_brightness, 53)
+        with patch.object(b, "STREAM_FPS", 20):
+            self.assertEqual(self.make_bridge().output.period, 1 / 20)
+
+    def test_layout_rediscovery_reconciles_panel_entities(self):
+        self.bridge.handle_panel_command(1, {"brightness": 42})
+        with (
+            patch.object(b, "get_panel_layout", return_value=[b.Panel(1), b.Panel(77, 100)]),
+            patch.object(b, "load_zones_from_options", return_value=[]),
+        ):
+            self.bridge.maintenance("rediscover")
+        self.out.step()
+        self.assertEqual(self.bridge.panel_ids, [1, 77])
+        self.assertEqual(self.bridge.state[1]["brightness"], 42)
+        self.assertEqual(self.bridge.state[77]["state"], "OFF")
+        self.assertEqual(self.socket.sendto.call_args.args[0][:2], bytes([0, 2]))
+        self.bridge.client.publish.assert_any_call(
+            f"{b.DISCOVERY_PREFIX}/light/{b.DEVICE_ID}_panel_9/config", "", retain=True
+        )
+
+    def test_explicit_percent_and_legacy_yaml(self):
+        zones = [
+            {"name": "One", "panels": [1], "brightness_multiplier": 0.7, "max_brightness": 1},
+            {
+                "name": "Two",
+                "panels": [2],
+                "brightness_multiplier_percent": 1,
+                "max_brightness_percent": 1,
+                "max_brightness": 1,
+            },
+        ]
+        with patch.dict(b.ADDON_OPTIONS, zones=zones):
+            one, two = b.load_zones_from_options({1, 2})
+            self.assertEqual((one.brightness_multiplier, one.max_brightness), (0.7, 255))
+            self.assertEqual((two.brightness_multiplier, two.max_brightness), (0.01, 3))
+        for invalid in [float("inf"), -1, 101, float("nan")]:
+            with self.assertRaises(ValueError):
+                b.percent(invalid)
+
+    def test_live_zone_control_and_restart(self):
+        self.bridge.handle_zone_command("top", {"brightness": 200})
+        self.out.step()
+        self.bridge.management.apply("scale_top", "30")
+        self.assertEqual(self.last("zone/top/state")["brightness"], 200)
+        self.assertEqual(self.last("panel/1/state")["brightness"], 60)
+        self.zones[0] = b.Zone("top", "Top", [1, 2, 3, 4, 5], 0.7)
+        other = self.make_bridge()
+        self.assertEqual(other.zones[0].brightness_multiplier, 0.3)
+        self.assertEqual(other.zone_requests["top"], 200)
+        other.handle_zone_command("top", {"brightness": 200})
+        self.assertEqual(other.state[1]["brightness"], 60)
+        other.handle_whole_light_command({"effect": "Aurora"})
+        other.management.apply("scale_top", 40)
+        self.assertEqual(other.output.target.scene, "Aurora")
+
+    def test_zero_multiplier_and_off_stay_off(self):
+        self.bridge.handle_zone_command("top", {"brightness": 200})
+        self.bridge.management.apply("scale_top", 0)
+        self.assertEqual(self.bridge.state[1]["brightness"], 0)
+        self.bridge.handle_zone_command("top", {"state": "OFF"})
+        self.bridge.management.apply("scale_top", 50)
+        self.assertEqual(self.bridge.state[1]["brightness"], 100)
+        self.assertFalse(self.bridge.device_power_on)
+        self.assertEqual(self.out.target.mode, "power")
