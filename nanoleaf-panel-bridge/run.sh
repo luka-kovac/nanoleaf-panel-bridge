@@ -21,4 +21,4 @@ export GLOBAL_SYNC_INTERVAL_SECONDS="$(jq -r '.global_sync_interval_seconds' /da
 # Persist state inside the add-on data directory.
 export STATE_FILE="/data/nanoleaf_panel_state.json"
 
-python /app/bridge.py
+exec python -u /app/bridge.py

@@ -16,6 +16,16 @@ Ensure you have a token for your Nanoleaf Shapes panel by holding down the power
 
 The custom panel painter card JS should be copied to `/config/www/nanoleaf-panel-painter-card.js` and added as a resource (`/local/nanoleaf-panel-painter-card.js`) to be used in a dashboard.
 
+## Hue Entertainment and after-sync settings
+
+Version 0.2.0 works with existing options and saved panel settings. The bridge starts output on the first command. A single worker sends the latest frame at the configured stream rate. REST mode still sends static frames.
+
+Hue and diyHue choose what happens when sync ends. The bridge applies incoming commands for Off, Last on state or a preset. Pause on last light leaves the final frame running. A pause in traffic never triggers a local scene recall. The existing `render_on_startup` preference applies only on the first broker connection after launch.
+
+Three panel, zone or whole-light updates within 250 ms trigger reduced reporting. During continuous updates, ordinary MQTT feedback is batched about twice a second, SVG previews about once a second and panel settings are saved about every two seconds. Power changes can publish sooner. After 600 ms of quiet, the bridge flushes pending feedback and state. An abrupt power loss can lose the latest unsaved changes.
+
+A zone slider shows the requested brightness. The individual panel lights and framebuffer show brightness after the multiplier and cap. For example, a zone set to 80% with a multiplier of 0.7 drives its panels at about 56%. Restoring the zone to 80% produces the same result. If panels were edited individually or loaded from an older state file, the bridge estimates the zone setting from their average brightness. An earlier capped request cannot always be reconstructed.
+
 ## Notes
 
 This add-on will expose Nanoleaf Shapes as MQTT lights for Home Assistant as both individual panels with the individual panel ID ("Nanoleaf Shapes Panel ####') for per-panel control, and as a single "full" light like the default integration, allowing saved effects (Scenes) to be used.
@@ -38,13 +48,13 @@ Relatively straightforward, descriptions added if required:
 | -------------------------------------- |:---------------------------------------------------------------:|
 | output_mode                            | stream UDP or rest REST mode                                    |
 | stream_fps                             | Number of UDP frames to send per second                         |
-| stream_transition_time                 | Transition setting of Nanoleaf API (in 10ms)                    |
+| stream_transition_time                 | Raw transition value written to each panel packet                    |
 | render_on_startup                      | Turn Nanoleaf on to saved state on startup                      |
 | global_brightness_value                | 0-100 set overrides default Nanoleaf integration brightness max |
-| sync_global_state                      | Override default Nanoleaf integration if it makes changes       |
-| global_sync_interval_seconds           | How often to override default Nanoleaf integration              |
+| sync_global_state                      | Poll controller power, brightness and native effect       |
+| global_sync_interval_seconds           | Seconds between controller polls              |
 | brightness_multiplier                  | 0-1 multiplier for how bright each zone can get                 |
-| max_brightness                         | 0-1 set max absolute brightness for each zone                   |
+| max_brightness                         | Integer cap, 1 means full, 2–100 percent, 101–255 raw                   |
 | layout_preview_panel_radius_multiplier | Set distance for panel shapes in preview card                   |
 
 Example config file:
