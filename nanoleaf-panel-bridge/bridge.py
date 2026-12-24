@@ -4,9 +4,8 @@ import json
 import math
 import os
 import random
-import socket
+import signal
 import struct
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -15,6 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import paho.mqtt.client as mqtt
 import requests
+
+from output import OutputWorker, Target
 
 # ----------------------------
 # Configuration helpers
@@ -1002,17 +1003,18 @@ class NanoleafBridge:
 
         self.lock = threading.RLock()
 
-        self.render_timer: Optional[threading.Timer] = None
+        self.output = OutputWorker(
+            self, STREAM_FPS, EXTCONTROL_REENABLE_INTERVAL_SECONDS,
+            RENDER_DEBOUNCE_SECONDS, (NANOLEAF_IP, EXTCONTROL_PORT),
+        )
+        self.connected_once = False
+        self.zone_requests = {}
+        self.zone_members = {z.zone_id: set(z.panel_ids) for z in self.zones}
 
         self.preview_timer: Optional[threading.Timer] = None
 
         self.global_sync_timer: Optional[threading.Timer] = None
         self.global_sync_started = False
-
-        self.stream_thread: Optional[threading.Thread] = None
-        self.stream_stop_event = threading.Event()
-        self.stream_socket: Optional[socket.socket] = None
-        self.extcontrol_last_enabled = 0.0
 
         # Desired per-panel framebuffer owned by the bridge.
         self.state: Dict[int, dict] = {
@@ -1068,22 +1070,20 @@ class NanoleafBridge:
         print(f"Bridge effects enabled: {ENABLE_BRIDGE_EFFECTS}")
         print(f"Connecting to MQTT broker {MQTT_HOST}:{MQTT_PORT}")
 
-        self.client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
-
+        self.output.thread.start()
         try:
-            self.client.loop_forever()
+            self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+            self.client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
+            self.client.loop_forever(retry_first_connection=True)
         except KeyboardInterrupt:
             print("Stopping bridge...")
+        finally:
             self.shutdown()
 
     def shutdown(self):
-        self.stop_streaming()
+        self.output.close()
 
         with self.lock:
-            if self.render_timer is not None:
-                self.render_timer.cancel()
-                self.render_timer = None
-
             if self.preview_timer is not None:
                 self.preview_timer.cancel()
                 self.preview_timer = None
@@ -1107,6 +1107,11 @@ class NanoleafBridge:
     # ----------------------------
 
     def on_connect(self, client, userdata, flags, reason_code, properties):
+        if reason_code != 0:
+            print(f"MQTT connection rejected: {reason_code}")
+            return
+        first_connection = not self.connected_once
+        self.connected_once = True
         print(f"Connected to MQTT: {reason_code}")
 
         client.publish(f"{BASE_TOPIC}/status", "online", retain=True)
@@ -1124,6 +1129,7 @@ class NanoleafBridge:
         if ENABLE_NANOLEAF_EFFECTS:
             self.refresh_effects(publish=False)
 
+        self.cleanup_removed_zones()
         self.publish_discovery()
         self.publish_layout_json()
         self.publish_all_states()
@@ -1132,7 +1138,7 @@ class NanoleafBridge:
         if SYNC_GLOBAL_STATE:
             self.start_global_sync()
 
-        if RENDER_ON_STARTUP:
+        if first_connection and RENDER_ON_STARTUP:
             should_render = True
 
             if RESTORE_ONLY_IF_NANOLEAF_ON and self.device_power_on is not True:
@@ -1174,6 +1180,8 @@ class NanoleafBridge:
                 print(f"Invalid JSON on {topic}: {payload_raw}")
                 return
 
+        if not isinstance(payload, dict):
+            return
         try:
             if topic == f"{BASE_TOPIC}/set":
                 self.handle_whole_light_command(payload)
@@ -1247,7 +1255,9 @@ class NanoleafBridge:
             except (TypeError, ValueError):
                 print(f"Ignoring invalid brush transition value: {payload['transition']}")
 
-        if "brightness" in payload or "bri" in payload or "color" in payload or xy_value is not None:
+        if "state" not in payload and "on" not in payload and (
+            "brightness" in payload or "bri" in payload or "color" in payload or xy_value is not None
+        ):
             brush_state["state"] = "ON"
 
         brush_state["color_mode"] = "rgb"
@@ -1264,6 +1274,10 @@ class NanoleafBridge:
           adjust global Nanoleaf state only and do not restart the framebuffer.
         """
 
+        # Hue sends "none" to clear its own effect when recalling a preset.
+        if payload.get("effect") in ("none", "no_effect", None) and "effect" in payload:
+            payload = dict(payload)
+            payload.pop("effect")
         if ENABLE_NANOLEAF_EFFECTS and "effect" in payload:
             effect_name = str(payload["effect"])
 
@@ -1294,14 +1308,8 @@ class NanoleafBridge:
             for panel_id in self.panel_ids:
                 self.apply_payload_to_panel(panel_id, payload)
 
-            self.active_effect = None
-            self.update_optimistic_device_power_from_framebuffer()
-            self.save_state()
-
-        self.publish_all_states()
-        self.publish_global_attributes()
-        self.schedule_preview_publish()
-        self.schedule_render()
+            self.framebuffer_changed(self.panel_ids)
+        self.publish_changes(self.panel_ids)
 
     def handle_panel_command(self, panel_id: int, payload: dict):
         with self.lock:
@@ -1311,40 +1319,49 @@ class NanoleafBridge:
 
             self.apply_payload_to_panel(panel_id, payload)
 
-            # Any individual panel command exits native Nanoleaf effect mode.
-            self.active_effect = None
+            self.framebuffer_changed([panel_id])
+        self.publish_changes([panel_id])
 
-            self.update_optimistic_device_power_from_framebuffer()
-            self.save_state()
+    def zone_payload(self, zone: Zone, payload: dict):
+        adjusted = dict(payload)
+        requested = None
+        if "brightness" in payload:
+            requested = clamp(payload["brightness"])
+        elif "bri" in payload:
+            requested = clamp(float(payload["bri"]) * 255 / 254)
+        if requested is not None:
+            adjusted["brightness"] = scale_zone_brightness(zone, requested)
+        return adjusted, requested
 
-        self.publish_panel_state(panel_id)
+    def framebuffer_changed(self, panel_ids, zone=None, requested=None):
+        """Keep the exact input when possible, including rounding and capped values."""
+        changed = set(panel_ids)
+        for candidate in self.zones:
+            key = candidate.zone_id
+            if not self.zone_members[key].intersection(changed):
+                continue
+            if candidate == zone and requested is not None:
+                self.zone_requests[key] = requested
+            elif key in self.zone_requests:
+                expected = scale_zone_brightness(candidate, self.zone_requests[key])
+                if any(self.state[p]["brightness"] != expected for p in candidate.panel_ids):
+                    del self.zone_requests[key]
+
+        self.active_effect = None
+        self.schedule_render()
+        self.save_state()
+
+    def publish_changes(self, panel_ids):
+        changed = set(panel_ids)
+        for panel_id in changed:
+            self.publish_panel_state(panel_id)
+        for zone in self.zones:
+            if self.zone_members[zone.zone_id].intersection(changed):
+                self.publish_zone_state(zone)
         self.publish_whole_state()
         self.publish_framebuffer_json()
         self.publish_global_attributes()
         self.schedule_preview_publish()
-        self.schedule_render()
-
-    def scaled_zone_payload(self, zone: Zone, payload: dict) -> dict:
-        """Return a copy of a zone command with brightness limited for this zone.
-
-        diyHue/Hue Sync can keep sending full-brightness updates. Applying the
-        multiplier here means the Nanoleaf panels are dimmed without changing
-        the colour data or relying on the Hue app brightness balancer.
-        """
-        adjusted = copy.deepcopy(payload)
-
-        if "brightness" in adjusted:
-            adjusted["brightness"] = scale_zone_brightness(zone, adjusted["brightness"])
-        elif "bri" in adjusted:
-            # Convert Hue 1-254 brightness into HA 0-255, then scale it.
-            try:
-                brightness_255 = (float(adjusted["bri"]) / 254.0) * 255.0
-                adjusted["brightness"] = scale_zone_brightness(zone, brightness_255)
-                adjusted.pop("bri", None)
-            except (TypeError, ValueError):
-                pass
-
-        return adjusted
 
     def enforce_zone_brightness_limit(self, zone: Zone, panel_id: int):
         """Clamp existing panel brightness so colour-only zone commands stay dim."""
@@ -1364,7 +1381,7 @@ class NanoleafBridge:
             print(f"Ignoring command for unknown zone {zone_id}")
             return
 
-        adjusted_payload = self.scaled_zone_payload(zone, payload)
+        adjusted_payload, requested = self.zone_payload(zone, payload)
 
         with self.lock:
             for panel_id in zone.panel_ids:
@@ -1375,21 +1392,8 @@ class NanoleafBridge:
                 self.apply_payload_to_panel(panel_id, adjusted_payload)
                 self.enforce_zone_brightness_limit(zone, panel_id)
 
-            # Any zone command exits native Nanoleaf effect mode.
-            self.active_effect = None
-
-            self.update_optimistic_device_power_from_framebuffer()
-            self.save_state()
-
-        self.publish_zone_state(zone)
-        for panel_id in zone.panel_ids:
-            if panel_id in self.state:
-                self.publish_panel_state(panel_id)
-        self.publish_whole_state()
-        self.publish_framebuffer_json()
-        self.publish_global_attributes()
-        self.schedule_preview_publish()
-        self.schedule_render()
+            self.framebuffer_changed(zone.panel_ids, zone, requested)
+        self.publish_changes(zone.panel_ids)
 
     def is_bridge_effect_name(self, effect_name: Optional[str]) -> bool:
         if not ENABLE_BRIDGE_EFFECTS or not effect_name:
@@ -1418,8 +1422,7 @@ class NanoleafBridge:
                 for panel_id in self.panel_ids:
                     self.apply_payload_to_panel(panel_id, payload_without_effect)
 
-            self.update_optimistic_device_power_from_framebuffer()
-            self.save_state()
+            self.framebuffer_changed(self.panel_ids)
 
         if not USE_STREAMING:
             print(
@@ -1427,10 +1430,7 @@ class NanoleafBridge:
                 "REST mode can only render static sparkle frames."
             )
 
-        self.publish_all_states()
-        self.publish_global_attributes()
-        self.schedule_preview_publish()
-        self.schedule_render()
+        self.publish_changes(self.panel_ids)
 
     def remembered_nanoleaf_brightness(self) -> int:
         """Return the best known Nanoleaf global brightness in 1-100 units."""
@@ -1494,30 +1494,22 @@ class NanoleafBridge:
                 f"Effect '{effect_name}' was not in cached effect list; trying anyway"
             )
 
-        # Native Nanoleaf effect mode and bridge streaming mode are mutually exclusive.
-        self.stop_streaming()
-
         with self.lock:
             self.bridge_effect = None
             self.sparkle_multipliers.clear()
             self.sparkle_next_update = 0.0
+            if str(payload.get("state", "")).upper() == "OFF" or payload.get("on") is False:
+                self.device_power_on = False
+                self.output.request(Target("power", on=False))
+            else:
+                brightness = self.brightness_from_effect_payload(payload)
+                self.active_effect = effect_name
+                self.device_power_on = True
+                if brightness is not None:
+                    self.device_brightness = brightness
+                self.output.request(Target("native", True, brightness, effect_name))
 
-        if "state" in payload and str(payload["state"]).upper() == "OFF":
-            self.set_global_nanoleaf_state(on=False)
-            self.publish_all_states()
-            self.publish_global_attributes()
-            return
-
-        brightness = self.brightness_from_effect_payload(payload)
-
-        self.set_global_nanoleaf_state(
-            on=True,
-            brightness=brightness,
-        )
-
-        self.select_nanoleaf_effect(effect_name)
-
-        self.publish_whole_state()
+        self.publish_all_states()
         self.publish_global_attributes()
 
     def handle_native_effect_global_command(self, payload: dict) -> bool:
@@ -1582,16 +1574,19 @@ class NanoleafBridge:
             if on_value is None:
                 on_value = True
 
-        self.set_global_nanoleaf_state(
-            on=on_value,
-            brightness=brightness_value,
-        )
-
-        # Preserve the effect as the active mode.
         with self.lock:
-            self.active_effect = active_effect
+            # A brightness command can arrive while the scene is still activating.
+            pending = self.output.target
+            scene = pending.scene if pending and on_value is not False else None
+            if on_value is not None:
+                self.device_power_on = on_value
+            if brightness_value is not None:
+                self.device_brightness = brightness_value
+            elif pending:
+                brightness_value = pending.brightness
+            self.output.request(Target("native", on_value, brightness_value, scene))
 
-        self.publish_whole_state()
+        self.publish_all_states()
         self.publish_global_attributes()
 
         print(
@@ -1602,7 +1597,7 @@ class NanoleafBridge:
         return True
 
     def apply_payload_to_panel(self, panel_id: int, payload: dict):
-        panel_state = self.state[panel_id]
+        panel_state = copy.deepcopy(self.state[panel_id])
 
         if "state" in payload:
             state_value = str(payload["state"]).upper()
@@ -1651,7 +1646,9 @@ class NanoleafBridge:
                 print(f"Ignoring invalid transition value: {payload['transition']}")
 
         # HA often sends brightness/colour without explicit state.
-        if "brightness" in payload or "bri" in payload or "color" in payload or xy_value is not None:
+        if "state" not in payload and "on" not in payload and (
+            "brightness" in payload or "bri" in payload or "color" in payload or xy_value is not None
+        ):
             panel_state["state"] = "ON"
 
         panel_state["color_mode"] = "rgb"
@@ -1662,12 +1659,6 @@ class NanoleafBridge:
             normalise_panel_state(state)["state"] == "ON"
             for state in self.state.values()
         )
-
-    def update_optimistic_device_power_from_framebuffer(self):
-        if self.any_desired_panel_on():
-            self.device_power_on = True
-        elif TURN_GLOBAL_OFF_WHEN_FRAME_EMPTY:
-            self.device_power_on = False
 
     # ----------------------------
     # Persistence
@@ -1683,6 +1674,8 @@ class NanoleafBridge:
             print(f"Could not read saved state file {STATE_FILE}: {exc}")
             return
 
+        if not isinstance(saved, dict):
+            return
         with self.lock:
             for panel_id in self.panel_ids:
                 saved_state = saved.get(str(panel_id))
@@ -1692,6 +1685,15 @@ class NanoleafBridge:
                         fallback=self.state[panel_id],
                     )
 
+            requests_by_zone = saved.get("_zone_requests", {})
+            if isinstance(requests_by_zone, dict):
+                for zone in self.zones:
+                    requested = requests_by_zone.get(zone.zone_id)
+                    if isinstance(requested, int) and 0 <= requested <= 255:
+                        expected = scale_zone_brightness(zone, requested)
+                        if all(self.state[p]["brightness"] == expected for p in zone.panel_ids):
+                            self.zone_requests[zone.zone_id] = requested
+
         print(f"Loaded saved panel state from {STATE_FILE}")
 
     def save_state(self):
@@ -1700,6 +1702,8 @@ class NanoleafBridge:
                 str(panel_id): normalise_panel_state(state)
                 for panel_id, state in self.state.items()
             }
+
+            serialisable["_zone_requests"] = dict(self.zone_requests)
 
         try:
             if STATE_FILE.parent != Path("."):
@@ -1768,67 +1772,42 @@ class NanoleafBridge:
             )
             response.raise_for_status()
 
-        with self.lock:
-            if on is not None:
-                self.device_power_on = bool(on)
-
-            if brightness is not None:
-                self.device_brightness = bounded_int(brightness, minimum=1, maximum=100)
-
-        debug_log(
-            "Updated Nanoleaf global state: "
-            f"on={self.device_power_on}, brightness={self.device_brightness}"
-        )
+        debug_log(f"Updated Nanoleaf global state: on={on}, brightness={brightness}")
 
     def refresh_global_state(self, publish: bool = True):
+        with self.lock:
+            generation = self.output.generation
+            if self.output.pending or self.output.closed:
+                return
         try:
             global_state = self.get_global_nanoleaf_state()
         except Exception as exc:
-            print(f"Could not read Nanoleaf global state: {exc}")
+            print(f"Could not read Nanoleaf global state: {type(exc).__name__}")
             return
 
-        previous_power = self.device_power_on
-        previous_brightness = self.device_brightness
-
         with self.lock:
+            if generation != self.output.generation or self.output.pending or self.output.closed:
+                return
+            previous_power = self.device_power_on
+            previous_brightness = self.device_brightness
             if global_state["on"] is not None:
                 self.device_power_on = global_state["on"]
-
             if global_state["brightness"] is not None:
                 self.device_brightness = global_state["brightness"]
-
-            current_power = self.device_power_on
-            current_brightness = self.device_brightness
-            active_effect = self.active_effect
-
-        if previous_power != current_power:
-            print(f"Nanoleaf global power changed: {previous_power} -> {current_power}")
-
-            if current_power is False:
-                print("Nanoleaf was turned off externally; stopping UDP stream")
-                self.stop_streaming()
-
-            if (
-                current_power is True
-                and previous_power is False
-                and RESTORE_FRAMEBUFFER_WHEN_GLOBAL_TURNS_ON
-                and active_effect is None
-                and self.any_desired_panel_on()
-            ):
-                print("Nanoleaf was turned on externally; restoring bridge framebuffer")
-                self.schedule_render()
-
-        if previous_brightness != current_brightness:
-            print(
-                "Nanoleaf global brightness changed: "
-                f"{previous_brightness} -> {current_brightness}"
+            changed = (previous_power, previous_brightness) != (
+                self.device_power_on, self.device_brightness
             )
+            if previous_power != self.device_power_on:
+                if self.device_power_on is False:
+                    self.output.request(None)
+                elif (previous_power is False and RESTORE_FRAMEBUFFER_WHEN_GLOBAL_TURNS_ON
+                      and self.active_effect is None and self.any_desired_panel_on()):
+                    self.schedule_render()
+            previous_effect = self.active_effect
 
-        # Only sync selected native effect when we are not actively streaming.
-        if ENABLE_NANOLEAF_EFFECTS and not self.is_streaming():
+        if ENABLE_NANOLEAF_EFFECTS:
             self.refresh_selected_effect(publish=False)
-
-        if publish:
+        if publish and (changed or previous_effect != self.active_effect):
             self.publish_all_states()
             self.publish_global_attributes()
 
@@ -1897,7 +1876,7 @@ class NanoleafBridge:
         try:
             effects = self.get_nanoleaf_effects()
         except Exception as exc:
-            print(f"Could not load Nanoleaf effects: {exc}")
+            print(f"Could not load Nanoleaf effects: {type(exc).__name__}")
             effects = []
 
         with self.lock:
@@ -1931,7 +1910,7 @@ class NanoleafBridge:
                         if key in data and isinstance(data[key], list):
                             return self.extract_effect_names(data[key])
         except Exception as exc:
-            print(f"GET effects/effectsList failed, trying requestAll: {exc}")
+            print(f"GET effects/effectsList failed, trying requestAll: {type(exc).__name__}")
 
         # Fallback: command API requestAll.
         response = requests.put(
@@ -2009,26 +1988,27 @@ class NanoleafBridge:
         return "extcontrol" in normalised or "externalcontrol" in normalised
 
     def refresh_selected_effect(self, publish: bool = True):
+        with self.lock:
+            if self.output.target or self.output.closed:
+                return
+            generation = self.output.generation
         try:
             selected = self.get_selected_nanoleaf_effect()
         except Exception as exc:
-            print(f"Could not read selected Nanoleaf effect: {exc}")
+            print(f"Could not read selected Nanoleaf effect: {type(exc).__name__}")
             return
 
         if self.is_extcontrol_effect_name(selected):
             selected = None
 
         with self.lock:
-            # If bridge streaming is active, keep reporting the active bridge
-            # framebuffer/effect rather than a native Nanoleaf extControl effect.
-            if self.is_streaming_locked():
-                self.active_effect = None
-            else:
-                self.active_effect = selected
-                if selected:
-                    self.bridge_effect = None
-                    self.sparkle_multipliers.clear()
-                    self.sparkle_next_update = 0.0
+            if self.output.target or self.output.generation != generation or self.output.closed:
+                return
+            self.active_effect = selected
+            if selected:
+                self.bridge_effect = None
+                self.sparkle_multipliers.clear()
+                self.sparkle_next_update = 0.0
 
         if publish:
             self.publish_whole_state()
@@ -2049,76 +2029,32 @@ class NanoleafBridge:
             )
             response.raise_for_status()
 
-        with self.lock:
-            self.active_effect = effect_name
-            self.device_power_on = True
-
-        print(f"Selected Nanoleaf effect: {effect_name}")
-
-    # ----------------------------
-    # Debounced rendering
-    # ----------------------------
+        debug_log(f"Selected Nanoleaf effect: {effect_name}")
 
     def schedule_render(self):
         with self.lock:
-            if self.render_timer is not None:
-                self.render_timer.cancel()
-
-            self.render_timer = threading.Timer(
-                RENDER_DEBOUNCE_SECONDS,
-                self.flush_render,
-            )
-            self.render_timer.daemon = True
-            self.render_timer.start()
-
-    def flush_render(self):
-        with self.lock:
-            self.render_timer = None
-            state_snapshot = copy.deepcopy(self.state)
-
-        try:
-            self.render_to_nanoleaf(state_snapshot)
-        except Exception as exc:
-            print(f"Could not render to Nanoleaf: {exc}")
-
-    def render_to_nanoleaf(self, state_snapshot: Optional[Dict[int, dict]] = None):
-        if USE_STREAMING:
-            self.render_to_nanoleaf_stream(state_snapshot)
-        else:
-            self.render_to_nanoleaf_rest(state_snapshot)
-
-    # ----------------------------
-    # REST renderer fallback
-    # ----------------------------
-
-    def render_to_nanoleaf_rest(self, state_snapshot: Optional[Dict[int, dict]] = None):
-        state_source = copy.deepcopy(state_snapshot or self.state)
-        state_source = self.apply_bridge_effect_to_snapshot(state_source)
-
-        desired_on_panels = [
-            panel_id
-            for panel_id in self.panel_ids
-            if normalise_panel_state(state_source[panel_id])["state"] == "ON"
-        ]
-
-        if not desired_on_panels:
-            print("Framebuffer has no ON panels")
-
-            self.stop_streaming()
-
-            if TURN_GLOBAL_OFF_WHEN_FRAME_EMPTY:
-                self.set_global_nanoleaf_state(on=False)
-                self.publish_all_states()
-                self.publish_global_attributes()
+            if not self.any_desired_panel_on():
+                if TURN_GLOBAL_OFF_WHEN_FRAME_EMPTY:
+                    self.device_power_on = False
+                    self.output.request(Target("power", on=False))
+                else:
+                    self.output.request(None)
                 return
-
-        if FORCE_GLOBAL_ON_ON_RENDER or self.device_power_on is False:
+            on = True if FORCE_GLOBAL_ON_ON_RENDER or self.device_power_on is False else None
             brightness = self.global_brightness_for_render()
-            self.set_global_nanoleaf_state(on=True, brightness=brightness)
-        elif FORCE_GLOBAL_BRIGHTNESS_ON_RENDER:
-            brightness = self.global_brightness_for_render()
-            self.set_global_nanoleaf_state(brightness=brightness)
+            self.device_power_on = True
+            if brightness is not None:
+                self.device_brightness = brightness
+            self.output.request(Target(
+                "stream" if USE_STREAMING else "rest", on, brightness, overlay=self.bridge_effect
+            ))
 
+    def render_snapshot(self):
+        with self.lock:
+            snapshot = copy.deepcopy(self.state)
+        return self.apply_bridge_effect_to_snapshot(snapshot)
+
+    def render_to_nanoleaf_rest(self, state_source: Dict[int, dict]):
         parts = [str(len(self.panel_ids))]
 
         for panel_id in self.panel_ids:
@@ -2174,117 +2110,7 @@ class NanoleafBridge:
             print(f"Nanoleaf effect error {response.status_code}: {response.text}")
             response.raise_for_status()
 
-        with self.lock:
-            self.device_power_on = True
-            self.active_effect = None
-            if FORCE_GLOBAL_BRIGHTNESS_ON_RENDER:
-                render_brightness = self.global_brightness_for_render()
-                if render_brightness is not None:
-                    self.device_brightness = render_brightness
-
-        self.publish_all_states()
-        self.publish_global_attributes()
-
-        print(f"Rendered {len(self.panel_ids)} panels to Nanoleaf via REST")
-
-    # ----------------------------
-    # extControl streaming renderer
-    # ----------------------------
-
-    def render_to_nanoleaf_stream(
-        self, state_snapshot: Optional[Dict[int, dict]] = None
-    ):
-        state_source = copy.deepcopy(state_snapshot or self.state)
-        state_source = self.apply_bridge_effect_to_snapshot(state_source)
-
-        desired_on_panels = [
-            panel_id
-            for panel_id in self.panel_ids
-            if normalise_panel_state(state_source[panel_id])["state"] == "ON"
-        ]
-
-        if not desired_on_panels:
-            print("Framebuffer has no ON panels")
-
-            self.stop_streaming()
-
-            if TURN_GLOBAL_OFF_WHEN_FRAME_EMPTY:
-                self.set_global_nanoleaf_state(on=False)
-                self.publish_all_states()
-                self.publish_global_attributes()
-
-            return
-
-        if FORCE_GLOBAL_ON_ON_RENDER or self.device_power_on is False:
-            brightness = self.global_brightness_for_render()
-            self.set_global_nanoleaf_state(on=True, brightness=brightness)
-        elif FORCE_GLOBAL_BRIGHTNESS_ON_RENDER:
-            brightness = self.global_brightness_for_render()
-            self.set_global_nanoleaf_state(brightness=brightness)
-
-        with self.lock:
-            self.active_effect = None
-
-        self.start_streaming()
-
-        with self.lock:
-            self.device_power_on = True
-            if FORCE_GLOBAL_BRIGHTNESS_ON_RENDER:
-                render_brightness = self.global_brightness_for_render()
-                if render_brightness is not None:
-                    self.device_brightness = render_brightness
-
-        self.publish_all_states()
-        self.publish_global_attributes()
-
-    def is_streaming(self) -> bool:
-        with self.lock:
-            return self.is_streaming_locked()
-
-    def is_streaming_locked(self) -> bool:
-        return self.stream_thread is not None and self.stream_thread.is_alive()
-
-    def start_streaming(self):
-        with self.lock:
-            if self.stream_thread is not None and self.stream_thread.is_alive():
-                return
-
-            self.stream_stop_event.clear()
-
-            self.stream_thread = threading.Thread(
-                target=self.stream_loop,
-                name="nanoleaf-extcontrol-stream",
-                daemon=True,
-            )
-            self.stream_thread.start()
-
-        print(f"Started Nanoleaf UDP streamer at {STREAM_FPS:.1f} FPS")
-
-    def stop_streaming(self):
-        thread = None
-
-        with self.lock:
-            if self.stream_thread is not None:
-                thread = self.stream_thread
-
-            self.stream_stop_event.set()
-
-            if self.stream_socket is not None:
-                try:
-                    self.stream_socket.close()
-                except Exception:
-                    pass
-                self.stream_socket = None
-
-            self.stream_thread = None
-            self.extcontrol_last_enabled = 0.0
-
-        if (
-            thread is not None
-            and thread.is_alive()
-            and thread is not threading.current_thread()
-        ):
-            thread.join(timeout=1.0)
+        debug_log(f"Rendered {len(self.panel_ids)} panels via REST")
 
     def enable_extcontrol(self):
         payload = {
@@ -2319,75 +2145,7 @@ class NanoleafBridge:
             print(f"Nanoleaf extControl error {response.status_code}: {response.text}")
             response.raise_for_status()
 
-        with self.lock:
-            self.extcontrol_last_enabled = time.monotonic()
-            self.active_effect = None
-
         debug_log("Enabled Nanoleaf extControl mode")
-
-    def stream_loop(self):
-        period = 1.0 / STREAM_FPS
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-        with self.lock:
-            self.stream_socket = sock
-
-        while not self.stream_stop_event.is_set():
-            loop_started = time.monotonic()
-
-            try:
-                now = time.monotonic()
-
-                with self.lock:
-                    last_enabled = self.extcontrol_last_enabled
-
-                if (
-                    last_enabled == 0.0
-                    or now - last_enabled >= EXTCONTROL_REENABLE_INTERVAL_SECONDS
-                ):
-                    if FORCE_GLOBAL_ON_ON_RENDER:
-                        brightness = self.global_brightness_for_render()
-                        self.set_global_nanoleaf_state(on=True, brightness=brightness)
-                    elif FORCE_GLOBAL_BRIGHTNESS_ON_RENDER:
-                        brightness = self.global_brightness_for_render()
-                        self.set_global_nanoleaf_state(brightness=brightness)
-
-                    self.enable_extcontrol()
-
-                with self.lock:
-                    state_snapshot = copy.deepcopy(self.state)
-
-                if not self.snapshot_has_on_panels(state_snapshot):
-                    break
-
-                state_snapshot = self.apply_bridge_effect_to_snapshot(state_snapshot)
-                packet = self.build_extcontrol_packet(state_snapshot)
-                sock.sendto(packet, (NANOLEAF_IP, EXTCONTROL_PORT))
-
-            except OSError:
-                break
-            except Exception as exc:
-                print(f"Streaming error: {exc}")
-                time.sleep(1.0)
-
-            elapsed = time.monotonic() - loop_started
-            sleep_for = max(0.0, period - elapsed)
-            time.sleep(sleep_for)
-
-        try:
-            sock.close()
-        except Exception:
-            pass
-
-        with self.lock:
-            if self.stream_socket is sock:
-                self.stream_socket = None
-
-            if self.stream_thread is threading.current_thread():
-                self.stream_thread = None
-
-        print("Nanoleaf UDP stream loop exited")
 
     def apply_bridge_effect_to_snapshot(
         self,
@@ -2483,12 +2241,6 @@ class NanoleafBridge:
             self.sparkle_next_update = now
 
         return state_snapshot
-
-    def snapshot_has_on_panels(self, state_snapshot: Dict[int, dict]) -> bool:
-        return any(
-            normalise_panel_state(state_snapshot[panel_id])["state"] == "ON"
-            for panel_id in self.panel_ids
-        )
 
     def build_extcontrol_packet(self, state_snapshot: Dict[int, dict]) -> bytes:
         packet = bytearray()
@@ -2789,6 +2541,29 @@ class NanoleafBridge:
     # ----------------------------
     # MQTT discovery and state
     # ----------------------------
+
+    def cleanup_removed_zones(self):
+        # Only remove retained topics previously advertised by this installation.
+        path = STATE_FILE.with_suffix(".zones.json")
+        current = {f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_zone_{z.zone_id}/config"
+                   for z in self.zones}
+        try:
+            saved = json.loads(path.read_text()) if path.exists() else []
+            if not isinstance(saved, list):
+                return
+            for topic in set(saved) - current:
+                if (isinstance(topic, str)
+                        and topic.startswith(f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_zone_")
+                        and topic.endswith("/config")):
+                    result = self.client.publish(topic, "", qos=1, retain=True)
+                    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                        return
+            if current != set(saved):
+                temp = path.with_suffix(".tmp")
+                temp.write_text(json.dumps(sorted(current)))
+                temp.replace(path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"Could not reconcile zone discovery: {exc}")
 
     def publish_discovery(self):
         device = {
@@ -3091,7 +2866,15 @@ class NanoleafBridge:
         )
 
     def publish_zone_state(self, zone: Zone):
-        payload = json.dumps(self.aggregate_panel_ids_state(zone.panel_ids))
+        with self.lock:
+            state = self.aggregate_panel_ids_state(zone.panel_ids)
+            # The zone slider represents input. Panels and the preview keep
+            # reporting the actual scaled values. Never feed output back as input.
+            if zone.zone_id in self.zone_requests:
+                state["brightness"] = self.zone_requests[zone.zone_id]
+            elif state["state"] == "ON" and zone.brightness_multiplier > 0:
+                state["brightness"] = clamp(state["brightness"] / zone.brightness_multiplier)
+        payload = json.dumps(state)
 
         self.client.publish(
             f"{BASE_TOPIC}/zone/{zone.zone_id}/state",
@@ -3308,11 +3091,15 @@ class NanoleafBridge:
 
 
 def main():
-    try:
-        panels = get_panel_layout()
-    except Exception as exc:
-        print(f"Could not discover Nanoleaf panels: {exc}")
-        sys.exit(1)
+    delay = 1
+    while True:
+        try:
+            panels = get_panel_layout()
+            break
+        except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
+            print(f"Panel discovery failed ({type(exc).__name__}), retry in {delay}s")
+            time.sleep(delay)
+            delay = min(30, delay * 2)
 
     print("Discovered controllable panels:")
     for panel in panels:
@@ -3336,6 +3123,10 @@ def main():
         print("No configured zones; only All Panels and individual panel lights will be exposed")
 
     bridge = NanoleafBridge(panels, zones=zones)
+    def terminate(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
     bridge.start()
 
 
