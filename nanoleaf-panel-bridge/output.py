@@ -44,6 +44,8 @@ class OutputWorker:
             self.revision += 1
             # New colours must never postpone a frame or bypass network backoff.
             if target != self.target or target is None:
+                if self.target and self.target.mode == "stream":
+                    self.bridge.management.end_stream()
                 self.generation += 1
                 self.target = target
                 self.deadline = None if target is None else time.monotonic()
@@ -120,6 +122,7 @@ class OutputWorker:
                 packet = self.bridge.build_extcontrol_packet(self.bridge.render_snapshot())
                 if self.current(generation):
                     self.sock.sendto(packet, self.destination)
+                    self.bridge.management.frame()
             elif target.mode == "rest":
                 snapshot = self.bridge.render_snapshot()
                 if self.current(generation):
@@ -132,6 +135,9 @@ class OutputWorker:
             self.close_socket()
             with self.condition:
                 if self.current(generation):
+                    self.bridge.management.record(
+                        False, error=f"{target.mode}: {type(exc).__name__}"
+                    )
                     self.retry = min(15, self.retry * 2 or 1)
                     self.renew_at = 0
                     self.pending = activating
@@ -144,6 +150,8 @@ class OutputWorker:
         with self.condition:
             if not self.current(generation):
                 return
+            if self.retry or activating:
+                self.bridge.management.record(True, self.bridge.management.latency)
             self.retry = 0
             self.pending = False
             if target.mode == "stream":

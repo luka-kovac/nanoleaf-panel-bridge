@@ -1,5 +1,5 @@
 name: Nanoleaf Panel Bridge
-version: "0.2.1"
+version: "0.3.0"
 slug: nanoleaf_panel_bridge
 description: Expose Nanoleaf Shapes panels and configurable zones as MQTT lights
 startup: services

@@ -1,3 +1,8 @@
+## 0.3.0
+
+- Add nine opt-in diagnostic entities and six configuration controls. Adjust FPS, debug logging or the brightness ceiling without restarting the app.
+- Refresh scenes and panel layouts from Home Assistant. Restart stream only acts on an active stream.
+
 ## 0.2.1
 
 - Preserve the previous scene list when a refresh fails. Avoid logging controller response bodies.
