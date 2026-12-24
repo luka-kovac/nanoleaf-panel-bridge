@@ -7,15 +7,15 @@ import signal
 import struct
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import paho.mqtt.client as mqtt
 import requests
 
-from dataclasses import replace
-from management import Management, VERSION
+from management import Management
+from onboarding import RUNTIME
 from output import OutputWorker, Target
 from reporting import ReportingWorker
 
@@ -91,7 +91,7 @@ def load_addon_options() -> dict:
     return data
 
 
-ADDON_OPTIONS = load_addon_options()
+ADDON_OPTIONS = {**load_addon_options(), **RUNTIME}
 
 
 def config_value(option_name: str, env_name: str, default: Any = None, *, allow_empty: bool = False) -> Any:
@@ -586,6 +586,13 @@ def scale_zone_brightness(zone: Zone, brightness: int | float) -> int:
     return bounded_int(scaled, minimum=0, maximum=zone.max_brightness)
 
 
+def percent(value):
+    number = float(value)
+    if not 0 <= number <= 100:
+        raise ValueError("Brightness percentage must be between 0 and 100")
+    return number
+
+
 def load_zones_from_options(valid_panel_ids: set[int]) -> List[Zone]:
     raw_zones = ADDON_OPTIONS.get("zones", [])
 
@@ -642,6 +649,11 @@ def load_zones_from_options(valid_panel_ids: set[int]) -> List[Zone]:
             item.get("max_brightness", item.get("brightness_max"))
         )
 
+        # Explicit percentage fields take precedence over the legacy mixed units.
+        if item.get("brightness_multiplier_percent") is not None:
+            brightness_multiplier = percent(item["brightness_multiplier_percent"]) / 100
+        if item.get("max_brightness_percent") is not None:
+            max_brightness = clamp(percent(item["max_brightness_percent"]) * 255 / 100)
         used_ids.add(zone_id)
         zones.append(
             Zone(
@@ -1046,6 +1058,7 @@ class NanoleafBridge:
             "stream_fps": STREAM_FPS,
             "brightness_limit": config_int("global_brightness_limit", "GLOBAL_BRIGHTNESS_LIMIT", 100, 1, 100),
         })
+        self.management.configure_zones(self.zones)
         self.output.period = 1 / self.management.values["stream_fps"]
         self.load_state()
 
@@ -1054,6 +1067,9 @@ class NanoleafBridge:
             client_id="nanoleaf_panel_bridge",
             protocol=mqtt.MQTTv5,
         )
+
+        if RUNTIME.get("mqtt_tls"):
+            self.client.tls_set()
 
         if MQTT_USER:
             self.client.username_pw_set(MQTT_USER, MQTT_PASS)
@@ -2067,7 +2083,31 @@ class NanoleafBridge:
 
         self.debug_log(f"Selected Nanoleaf effect: {effect_name}")
 
+    def change_zone_multiplier(self, zone_id, value):
+        with self.lock:
+            zone = self.zones_by_id[zone_id]
+            previous = zone.brightness_multiplier
+            requested = self.zone_requests.get(zone_id)
+            zone.brightness_multiplier = value / 100
+            for i in zone.panel_ids:
+                panel = self.state[i]
+                raw = requested
+                if raw is None:
+                    raw = clamp(panel["brightness"] / previous) if previous else 255
+                panel["brightness"] = scale_zone_brightness(zone, raw)
+            for other in self.zones:
+                if other != zone and self.zone_members[other.zone_id].intersection(zone.panel_ids):
+                    self.zone_requests.pop(other.zone_id, None)
+            if self.device_power_on and not self.active_effect and self.any_desired_panel_on():
+                self.schedule_render()
+            self.reporting.changed_panels(zone.panel_ids, urgent=True)
+        self.publish_zone_attributes(zone)
+        self.publish_layout_json()
+
     def apply_setting(self, key, value):
+        if key.startswith("scale_"):
+            self.change_zone_multiplier(key[6:], value)
+            return
         with self.lock:
             if key == "stream_fps":
                 self.output.period = 1 / value
@@ -2109,6 +2149,7 @@ class NanoleafBridge:
                 self.panels, self.panel_ids = panels, ids
                 self.state = {i: self.state.get(i, default_panel_state()) for i in ids}
                 self.zones = zones
+                self.management.configure_zones(zones)
                 self.zones_by_id = {z.zone_id: z for z in zones}
                 self.zone_members = {z.zone_id: set(z.panel_ids) for z in zones}
                 self.zone_requests = {key: val for key, val in self.zone_requests.items()
@@ -2635,6 +2676,8 @@ class NanoleafBridge:
                 if (isinstance(topic, str)
                         and topic.startswith(f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_zone_")
                         and topic.endswith("/config")):
+                    zone_id = topic.removeprefix(f"{DISCOVERY_PREFIX}/light/{DEVICE_ID}_zone_").removesuffix("/config")
+                    self.client.publish(f"{DISCOVERY_PREFIX}/number/{DEVICE_ID}_bridge_scale_{zone_id}/config", "", retain=True)
                     result = self.client.publish(topic, "", qos=1, retain=True)
                     if result.rc != mqtt.MQTT_ERR_SUCCESS:
                         return
@@ -2644,6 +2687,22 @@ class NanoleafBridge:
                 temp.replace(path)
         except (OSError, ValueError, TypeError) as exc:
             print(f"Could not reconcile zone discovery: {exc}")
+
+    def publish_zone_attributes(self, zone):
+        attrs = {
+            "zone_id": zone.zone_id,
+            "panel_ids": zone.panel_ids,
+            "panel_count": len(zone.panel_ids),
+            "brightness_multiplier": zone.brightness_multiplier,
+            "max_brightness": zone.max_brightness,
+            "effective_max_brightness": zone_effective_max_brightness(zone),
+        }
+
+        self.client.publish(
+            f"{BASE_TOPIC}/zone/{zone.zone_id}/attributes",
+            json.dumps(attrs),
+            retain=True,
+        )
 
     def publish_discovery(self):
         device = {
@@ -2750,20 +2809,7 @@ class NanoleafBridge:
                 retain=True,
             )
 
-            attrs = {
-                "zone_id": zone.zone_id,
-                "panel_ids": zone.panel_ids,
-                "panel_count": len(zone.panel_ids),
-                "brightness_multiplier": zone.brightness_multiplier,
-                "max_brightness": zone.max_brightness,
-                "effective_max_brightness": zone_effective_max_brightness(zone),
-            }
-
-            self.client.publish(
-                f"{BASE_TOPIC}/zone/{zone.zone_id}/attributes",
-                json.dumps(attrs),
-                retain=True,
-            )
+            self.publish_zone_attributes(zone)
 
         layout_sensor_config = {
             "name": "Layout",
@@ -3164,13 +3210,15 @@ class NanoleafBridge:
 # ----------------------------
 
 
-def main():
+def main(setup=None):
     delay = 1
     while True:
         try:
             panels = get_panel_layout()
             break
         except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
+            if setup:
+                setup.message = "Controller unavailable. Check its address, token and network. Retrying…"
             print(f"Panel discovery failed ({type(exc).__name__}), retry in {delay}s")
             time.sleep(delay)
             delay = min(30, delay * 2)
@@ -3197,6 +3245,9 @@ def main():
         print("No configured zones; only All Panels and individual panel lights will be exposed")
 
     bridge = NanoleafBridge(panels, zones=zones)
+    if setup:
+        setup.bridge = bridge
+        setup.message = "Connecting to MQTT"
 
     def terminate(signum, frame):
         raise KeyboardInterrupt

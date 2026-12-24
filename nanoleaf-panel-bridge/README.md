@@ -4,21 +4,19 @@ A bridge to expose Nanoleaf Shapes panels as individual panels in Home Assistant
 
 [![Open your Home Assistant instance and show the add app repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fluka-kovac%2Fnanoleaf-panel-bridge)
 
-## Usage
+## Getting started
 
-Install as a repository in Home Assistant and install the App.
+Install the app from this repository. Start Mosquitto and configure the MQTT integration in Home Assistant. Start the bridge and select **Open Web UI** to find and pair a Shapes controller. Existing installations can keep their current credentials and zones.
 
-Ensure you have an MQTT broker (tested with Mosquitto in HA).
+Adjust streaming FPS, global brightness limit and zone multipliers live. Advanced settings include stream restart, panel rediscovery, scene refresh and debugging. Nine optional diagnostic entities start disabled.
 
-The config is editable in Home Assistant, YAML will need to be used to set up zones with multiple panels.
-
-Ensure you have a token for your Nanoleaf Shapes panel by holding down the power button on the Shapes for 5-7 seconds until the lights flash, then running `curl -X POST http://xxx.xxx.xxx.xxx:16021/api/v1/new` with the IP address of your Shapes.
+See the [setup, controls and troubleshooting guide](DOCS.md) for pairing, manual configuration, percentage-based zones and diagnostics.
 
 The custom panel painter card JS should be copied to `/config/www/nanoleaf-panel-painter-card.js` and added as a resource (`/local/nanoleaf-panel-painter-card.js`) to be used in a dashboard.
 
 ## Hue Entertainment and after-sync settings
 
-Version 0.2.0 works with existing options and saved panel settings. The bridge starts output on the first command. A single worker sends the latest frame at the configured stream rate. REST mode still sends static frames.
+Version 0.4.0 works with existing options and saved panel settings. The bridge starts output on the first command. A single worker sends the latest frame at the configured stream rate. REST mode still sends static frames.
 
 Hue and diyHue choose what happens when sync ends. The bridge applies incoming commands for Off, Last on state or a preset. Pause on last light leaves the final frame running. A pause in traffic never triggers a local scene recall. The existing `render_on_startup` preference applies only on the first broker connection after launch.
 
@@ -42,7 +40,7 @@ My primary use for this was to enable functionality with Entertainment Zones in 
 
 ### Options
 
-Relatively straightforward, descriptions added if required:
+Common options are listed below. The Configuration tab includes descriptions and ranges.
 
 | Configurable Options                   | Description                                                     |
 | -------------------------------------- |:---------------------------------------------------------------:|
@@ -53,11 +51,14 @@ Relatively straightforward, descriptions added if required:
 | global_brightness_value                | 0-100 set overrides default Nanoleaf integration brightness max |
 | sync_global_state                      | Poll controller power, brightness and native effect       |
 | global_sync_interval_seconds           | Seconds between controller polls              |
+| brightness_multiplier_percent | Zone scaling from 0 to 100 percent |
+| max_brightness_percent | Zone brightness cap from 0 to 100 percent |
+| global_brightness_limit | Upper limit for controller brightness commands from the bridge |
 | brightness_multiplier                  | 0-1 multiplier for how bright each zone can get                 |
 | max_brightness                         | Integer cap, 1 means full, 2–100 percent, 101–255 raw                   |
 | layout_preview_panel_radius_multiplier | Set distance for panel shapes in preview card                   |
 
-Example config file:
+For manual setup, adapt the following example and replace the panel IDs with your own.
 
 ```
 nanoleaf_ip: 192.168.xxx.xxx
@@ -104,8 +105,8 @@ zones:
       - 63775
       - 62872
       - 7593
-    brightness_multiplier: 0.7
-    max_brightness: 1
+    brightness_multiplier_percent: 70
+    max_brightness_percent: 100
   - name: Bottom Row
     id: nanoleaf_bottom_row
     panels:
@@ -113,8 +114,8 @@ zones:
       - 48544
       - 19012
       - 19960
-    brightness_multiplier: 0.7
-    max_brightness: 1
+    brightness_multiplier_percent: 70
+    max_brightness_percent: 100
 ```
 
 Please note this was created with the help of AI, my programming skills are not this good.

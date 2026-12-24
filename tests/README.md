@@ -3,7 +3,7 @@
 Run these commands from the repository root in a Python 3.12 virtual environment.
 
 ```sh
-python -m pip install requests paho-mqtt
+python -m pip install -r nanoleaf-panel-bridge/requirements.txt PyYAML
 python -m unittest discover -s tests -v
 ```
 
@@ -12,7 +12,7 @@ The unit tests use a simulated clock and replace the hardware and MQTT interface
 ## Local network check
 
 ```sh
-python -m pip install mqttools
+python -m pip install mqttools==0.50.0
 python tests/loopback.py
 ```
 

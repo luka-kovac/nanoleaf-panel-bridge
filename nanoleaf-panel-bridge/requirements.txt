@@ -1,2 +1,4 @@
 requests==2.34.2
 paho-mqtt==2.2.0
+zeroconf==0.154.1
+waitress==3.0.2

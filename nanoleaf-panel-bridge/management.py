@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 DIAGNOSTICS = {
     "controller": ("Controller connectivity", {"device_class": "connectivity"}),
@@ -143,6 +143,17 @@ class Management:
                 "version": VERSION,
             }
 
+    def configure_zones(self, zones):
+        with self.lock:
+            self.defaults = {k: v for k, v in self.defaults.items() if not k.startswith("scale_")}
+            self.defaults.update(
+                {"scale_" + z.zone_id: round(z.brightness_multiplier * 100, 6) for z in zones}
+            )
+            self.values = self.defaults.copy()
+            self.load()
+            for z in zones:
+                z.brightness_multiplier = self.values["scale_" + z.zone_id] / 100
+
     def controls(self):
         result = {
             "debug_logging": ("switch", "Debug logging", {}),
@@ -158,6 +169,12 @@ class Management:
             ),
         }
         result.update({key: ("button", name, {}) for key, name in ACTIONS.items()})
+        for z in self.bridge.zones:
+            result["scale_" + z.zone_id] = (
+                "number",
+                f"{z.name} brightness multiplier",
+                {"min": 0, "max": 100, "step": 1, "unit_of_measurement": "%"},
+            )
         return result
 
     def validate(self, key, value):

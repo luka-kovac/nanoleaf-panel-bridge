@@ -178,7 +178,11 @@ class BridgeTest(unittest.TestCase):
         self.bridge.zones = self.zones[:1]
         self.bridge.client.publish.return_value.rc = 0
         self.bridge.cleanup_removed_zones()
-        self.bridge.client.publish.assert_called_once_with(
+        self.assertEqual(self.bridge.client.publish.call_count, 2)
+        self.bridge.client.publish.assert_any_call(
+            f"{b.DISCOVERY_PREFIX}/number/{b.DEVICE_ID}_bridge_scale_bottom/config", "", retain=True
+        )
+        self.bridge.client.publish.assert_any_call(
             f"{b.DISCOVERY_PREFIX}/light/{b.DEVICE_ID}_zone_bottom/config", "", qos=1, retain=True
         )
 
@@ -446,3 +450,48 @@ class BridgeTest(unittest.TestCase):
         self.bridge.client.publish.assert_any_call(
             f"{b.DISCOVERY_PREFIX}/light/{b.DEVICE_ID}_panel_9/config", "", retain=True
         )
+
+    def test_explicit_percent_and_legacy_yaml(self):
+        zones = [
+            {"name": "One", "panels": [1], "brightness_multiplier": 0.7, "max_brightness": 1},
+            {
+                "name": "Two",
+                "panels": [2],
+                "brightness_multiplier_percent": 1,
+                "max_brightness_percent": 1,
+                "max_brightness": 1,
+            },
+        ]
+        with patch.dict(b.ADDON_OPTIONS, zones=zones):
+            one, two = b.load_zones_from_options({1, 2})
+            self.assertEqual((one.brightness_multiplier, one.max_brightness), (0.7, 255))
+            self.assertEqual((two.brightness_multiplier, two.max_brightness), (0.01, 3))
+        for invalid in [float("inf"), -1, 101, float("nan")]:
+            with self.assertRaises(ValueError):
+                b.percent(invalid)
+
+    def test_live_zone_control_and_restart(self):
+        self.bridge.handle_zone_command("top", {"brightness": 200})
+        self.out.step()
+        self.bridge.management.apply("scale_top", "30")
+        self.assertEqual(self.last("zone/top/state")["brightness"], 200)
+        self.assertEqual(self.last("panel/1/state")["brightness"], 60)
+        self.zones[0] = b.Zone("top", "Top", [1, 2, 3, 4, 5], 0.7)
+        other = self.make_bridge()
+        self.assertEqual(other.zones[0].brightness_multiplier, 0.3)
+        self.assertEqual(other.zone_requests["top"], 200)
+        other.handle_zone_command("top", {"brightness": 200})
+        self.assertEqual(other.state[1]["brightness"], 60)
+        other.handle_whole_light_command({"effect": "Aurora"})
+        other.management.apply("scale_top", 40)
+        self.assertEqual(other.output.target.scene, "Aurora")
+
+    def test_zero_multiplier_and_off_stay_off(self):
+        self.bridge.handle_zone_command("top", {"brightness": 200})
+        self.bridge.management.apply("scale_top", 0)
+        self.assertEqual(self.bridge.state[1]["brightness"], 0)
+        self.bridge.handle_zone_command("top", {"state": "OFF"})
+        self.bridge.management.apply("scale_top", 50)
+        self.assertEqual(self.bridge.state[1]["brightness"], 100)
+        self.assertFalse(self.bridge.device_power_on)
+        self.assertEqual(self.out.target.mode, "power")
