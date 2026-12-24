@@ -1767,7 +1767,7 @@ class NanoleafBridge:
 
         if not response.ok:
             print(
-                f"Nanoleaf global state error {response.status_code}: {response.text}"
+                f"Nanoleaf global state error {response.status_code}"
             )
             response.raise_for_status()
 
@@ -1875,7 +1875,7 @@ class NanoleafBridge:
             effects = self.get_nanoleaf_effects()
         except Exception as exc:
             print(f"Could not load Nanoleaf effects: {type(exc).__name__}")
-            effects = []
+            return False
 
         with self.lock:
             self.effects = effects
@@ -1923,7 +1923,7 @@ class NanoleafBridge:
 
         if not response.ok:
             print(
-                f"Nanoleaf requestAll effects error {response.status_code}: {response.text}"
+                f"Nanoleaf requestAll effects error {response.status_code}"
             )
             response.raise_for_status()
 
@@ -2023,7 +2023,7 @@ class NanoleafBridge:
 
         if not response.ok:
             print(
-                f"Nanoleaf select effect error {response.status_code}: {response.text}"
+                f"Nanoleaf select effect error {response.status_code}"
             )
             response.raise_for_status()
 
@@ -2105,7 +2105,7 @@ class NanoleafBridge:
         )
 
         if not response.ok:
-            print(f"Nanoleaf effect error {response.status_code}: {response.text}")
+            print(f"Nanoleaf effect error {response.status_code}")
             response.raise_for_status()
 
         debug_log(f"Rendered {len(self.panel_ids)} panels via REST")
@@ -2140,7 +2140,7 @@ class NanoleafBridge:
             )
 
         if not response.ok:
-            print(f"Nanoleaf extControl error {response.status_code}: {response.text}")
+            print(f"Nanoleaf extControl error {response.status_code}")
             response.raise_for_status()
 
         debug_log("Enabled Nanoleaf extControl mode")

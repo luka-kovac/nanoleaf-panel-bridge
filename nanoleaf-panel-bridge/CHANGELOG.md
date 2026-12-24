@@ -1,3 +1,8 @@
+## 0.2.1
+
+- Preserve the previous scene list when a refresh fails. Avoid logging controller response bodies.
+- Add automatic checks for changes, including a simulated long session, MQTT loopback and container build.
+
 ## 0.2.0
 
 - Keep rendering at the configured stream rate while batching MQTT feedback, preview refreshes and disk saves during rapid updates.

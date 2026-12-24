@@ -335,3 +335,27 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.state[1]["brightness"], 169)
         self.assertEqual(self.bridge.bridge_effect, b.SPARKLE_EFFECT_NAME)
         self.assertTrue(self.bridge.sparkle_multipliers)
+
+    def test_extended_stream_and_repeated_restore(self):
+        # Simulate an hour of active sessions with controller renewals and idle gaps.
+        self.socket.sendto = lambda *args: None
+        for i in range(120):
+            self.clock.return_value = 30 * i
+            self.bridge.handle_zone_command("top", {"brightness": 200})
+            self.out.step()
+            for level in (80, 220, 100, 200):
+                self.clock.return_value += .05
+                self.bridge.handle_zone_command("top", {"brightness": level})
+                self.out.step()
+            self.clock.return_value += 1
+            self.bridge.reporting.flush()
+            self.assertEqual(self.bridge.state[1]["brightness"], 140)
+            self.assertEqual(self.bridge.zone_requests["top"], 200)
+            self.assertIsNone(self.bridge.reporting.save_at)
+        self.assertEqual(self.out.generation, 1)
+        self.assertGreaterEqual(self.put.call_count, 120)
+
+    def test_recovery_preserves_failed_effect_refresh(self):
+        self.bridge.get_nanoleaf_effects = Mock(side_effect=b.requests.Timeout())
+        self.bridge.refresh_effects(publish=False)
+        self.assertEqual(self.bridge.effects, ["Aurora"])
