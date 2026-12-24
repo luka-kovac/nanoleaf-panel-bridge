@@ -4,16 +4,15 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass(frozen=True)
 class Target:
     mode: str
-    on: Optional[bool] = None
-    brightness: Optional[int] = None
-    scene: Optional[str] = None
-    overlay: Optional[str] = None
+    on: bool | None = None
+    brightness: int | None = None
+    scene: str | None = None
+    overlay: str | None = None
 
 
 class OutputWorker:
@@ -53,10 +52,6 @@ class OutputWorker:
                 self.renew_at = 0
                 self.retry = 0
                 self.pending = target is not None
-                self.condition.notify()
-            elif self.deadline is None:
-                self.deadline = time.monotonic()
-                self.pending = True
                 self.condition.notify()
 
     def close(self):
@@ -103,12 +98,16 @@ class OutputWorker:
             generation = self.generation
             revision = self.revision
             renew = now >= self.renew_at
+            activating = self.pending
         try:
             if target.mode != "stream":
                 self.close_socket()
-            if target.mode != "stream" or renew:
-                if target.on is not None or target.brightness is not None:
-                    self.bridge.set_global_nanoleaf_state(target.on, target.brightness)
+            # Refreshing extControl must not replay an old power or brightness
+            # command after a user changes the controller independently.
+            if (target.mode != "stream" or activating) and (
+                target.on is not None or target.brightness is not None
+            ):
+                self.bridge.set_global_nanoleaf_state(target.on, target.brightness)
             if not self.current(generation):
                 return
             if target.mode == "stream":
@@ -135,9 +134,11 @@ class OutputWorker:
                 if self.current(generation):
                     self.retry = min(15, self.retry * 2 or 1)
                     self.renew_at = 0
-                    self.pending = True
+                    self.pending = activating
                     self.deadline = time.monotonic() + self.retry
-                    print(f"Nanoleaf {target.mode} failed ({type(exc).__name__}), retry in {self.retry}s")
+                    print(
+                        f"Nanoleaf {target.mode} failed ({type(exc).__name__}), retry in {self.retry}s"
+                    )
             return
 
         with self.condition:
@@ -148,7 +149,12 @@ class OutputWorker:
             if target.mode == "stream":
                 if renew:
                     self.renew_at = time.monotonic() + self.refresh
-                self.deadline = max(now + self.period, time.monotonic())
+                # Anchor to the scheduled time so OS wake-up jitter does not
+                # accumulate. Skip missed frames after a slow request.
+                self.deadline += self.period
+                finished = time.monotonic()
+                if self.deadline <= finished:
+                    self.deadline = finished + self.period
                 return
             if target.mode == "rest":
                 self.rest_ready = now + self.rest_interval

@@ -3,7 +3,6 @@ import html
 import json
 import math
 import os
-import random
 import signal
 import struct
 import threading
@@ -16,6 +15,7 @@ import paho.mqtt.client as mqtt
 import requests
 
 from output import OutputWorker, Target
+from reporting import ReportingWorker
 
 # ----------------------------
 # Configuration helpers
@@ -1008,10 +1008,14 @@ class NanoleafBridge:
             RENDER_DEBOUNCE_SECONDS, (NANOLEAF_IP, EXTCONTROL_PORT),
         )
         self.connected_once = False
-        self.zone_requests = {}
+        self.zone_requests: dict[str, int] = {}
         self.zone_members = {z.zone_id: set(z.panel_ids) for z in self.zones}
 
-        self.preview_timer: Optional[threading.Timer] = None
+        self.reporting = ReportingWorker(
+            self, LAYOUT_PREVIEW_DEBOUNCE_SECONDS if ENABLE_LAYOUT_PREVIEW else None
+        )
+        self.publish_lock = threading.RLock()
+        self.last_attributes = None
 
         self.global_sync_timer: Optional[threading.Timer] = None
         self.global_sync_started = False
@@ -1071,6 +1075,7 @@ class NanoleafBridge:
         print(f"Connecting to MQTT broker {MQTT_HOST}:{MQTT_PORT}")
 
         self.output.thread.start()
+        self.reporting.thread.start()
         try:
             self.client.reconnect_delay_set(min_delay=1, max_delay=30)
             self.client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
@@ -1084,17 +1089,13 @@ class NanoleafBridge:
         self.output.close()
 
         with self.lock:
-            if self.preview_timer is not None:
-                self.preview_timer.cancel()
-                self.preview_timer = None
-
             if self.global_sync_timer is not None:
                 self.global_sync_timer.cancel()
                 self.global_sync_timer = None
 
             self.global_sync_started = False
 
-        self.save_state()
+        self.reporting.close()
 
         try:
             self.client.publish(f"{BASE_TOPIC}/status", "offline", retain=True)
@@ -1309,7 +1310,6 @@ class NanoleafBridge:
                 self.apply_payload_to_panel(panel_id, payload)
 
             self.framebuffer_changed(self.panel_ids)
-        self.publish_changes(self.panel_ids)
 
     def handle_panel_command(self, panel_id: int, payload: dict):
         with self.lock:
@@ -1320,7 +1320,6 @@ class NanoleafBridge:
             self.apply_payload_to_panel(panel_id, payload)
 
             self.framebuffer_changed([panel_id])
-        self.publish_changes([panel_id])
 
     def zone_payload(self, zone: Zone, payload: dict):
         adjusted = dict(payload)
@@ -1348,20 +1347,23 @@ class NanoleafBridge:
                     del self.zone_requests[key]
 
         self.active_effect = None
+        previous_power = self.device_power_on
         self.schedule_render()
-        self.save_state()
+        power_changed = previous_power != self.device_power_on
+        self.reporting.changed_panels(
+            self.panel_ids if power_changed else changed, urgent=power_changed
+        )
 
     def publish_changes(self, panel_ids):
-        changed = set(panel_ids)
-        for panel_id in changed:
-            self.publish_panel_state(panel_id)
-        for zone in self.zones:
-            if self.zone_members[zone.zone_id].intersection(changed):
-                self.publish_zone_state(zone)
-        self.publish_whole_state()
-        self.publish_framebuffer_json()
-        self.publish_global_attributes()
-        self.schedule_preview_publish()
+        with self.publish_lock:
+            for panel_id in panel_ids:
+                self.publish_panel_state(panel_id)
+            for zone in self.zones:
+                if self.zone_members[zone.zone_id].intersection(panel_ids):
+                    self.publish_zone_state(zone)
+            self.publish_whole_state()
+            self.publish_framebuffer_json()
+            self.publish_global_attributes()
 
     def enforce_zone_brightness_limit(self, zone: Zone, panel_id: int):
         """Clamp existing panel brightness so colour-only zone commands stay dim."""
@@ -1393,7 +1395,6 @@ class NanoleafBridge:
                 self.enforce_zone_brightness_limit(zone, panel_id)
 
             self.framebuffer_changed(zone.panel_ids, zone, requested)
-        self.publish_changes(zone.panel_ids)
 
     def is_bridge_effect_name(self, effect_name: Optional[str]) -> bool:
         if not ENABLE_BRIDGE_EFFECTS or not effect_name:
@@ -1429,8 +1430,6 @@ class NanoleafBridge:
                 f"{effect_name} works best with output_mode=stream; "
                 "REST mode can only render static sparkle frames."
             )
-
-        self.publish_changes(self.panel_ids)
 
     def remembered_nanoleaf_brightness(self) -> int:
         """Return the best known Nanoleaf global brightness in 1-100 units."""
@@ -1510,7 +1509,6 @@ class NanoleafBridge:
                 self.output.request(Target("native", True, brightness, effect_name))
 
         self.publish_all_states()
-        self.publish_global_attributes()
 
     def handle_native_effect_global_command(self, payload: dict) -> bool:
         """
@@ -1587,9 +1585,8 @@ class NanoleafBridge:
             self.output.request(Target("native", on_value, brightness_value, scene))
 
         self.publish_all_states()
-        self.publish_global_attributes()
 
-        print(
+        debug_log(
             "Handled All Panels global command while native effect is active: "
             f"effect={active_effect}, on={on_value}, brightness={brightness_value}"
         )
@@ -1696,7 +1693,7 @@ class NanoleafBridge:
 
         print(f"Loaded saved panel state from {STATE_FILE}")
 
-    def save_state(self):
+    def save_state(self) -> bool:
         with self.lock:
             serialisable = {
                 str(panel_id): normalise_panel_state(state)
@@ -1712,8 +1709,10 @@ class NanoleafBridge:
             tmp_file = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp")
             tmp_file.write_text(json.dumps(serialisable, indent=2))
             tmp_file.replace(STATE_FILE)
+            return True
         except Exception as exc:
             print(f"Could not save panel state to {STATE_FILE}: {exc}")
+            return False
 
     # ----------------------------
     # Nanoleaf global state
@@ -1776,7 +1775,7 @@ class NanoleafBridge:
 
     def refresh_global_state(self, publish: bool = True):
         with self.lock:
-            generation = self.output.generation
+            revision = self.output.revision
             if self.output.pending or self.output.closed:
                 return
         try:
@@ -1786,7 +1785,7 @@ class NanoleafBridge:
             return
 
         with self.lock:
-            if generation != self.output.generation or self.output.pending or self.output.closed:
+            if revision != self.output.revision or self.output.pending or self.output.closed:
                 return
             previous_power = self.device_power_on
             previous_brightness = self.device_brightness
@@ -1809,7 +1808,6 @@ class NanoleafBridge:
             self.refresh_selected_effect(publish=False)
         if publish and (changed or previous_effect != self.active_effect):
             self.publish_all_states()
-            self.publish_global_attributes()
 
     def start_global_sync(self):
         with self.lock:
@@ -2495,30 +2493,13 @@ class NanoleafBridge:
         return "".join(parts)
 
     def schedule_preview_publish(self, immediate: bool = False):
-        if not ENABLE_LAYOUT_PREVIEW:
-            return
-
-        if immediate or LAYOUT_PREVIEW_DEBOUNCE_SECONDS == 0:
-            self.publish_preview_image()
-            return
-
-        with self.lock:
-            if self.preview_timer is not None:
-                self.preview_timer.cancel()
-
-            self.preview_timer = threading.Timer(
-                LAYOUT_PREVIEW_DEBOUNCE_SECONDS,
-                self.publish_preview_image,
-            )
-            self.preview_timer.daemon = True
-            self.preview_timer.start()
+        self.reporting.preview(immediate)
 
     def publish_preview_image(self):
         if not ENABLE_LAYOUT_PREVIEW:
             return
 
         with self.lock:
-            self.preview_timer = None
             state_snapshot = copy.deepcopy(self.state)
 
         try:
@@ -2757,7 +2738,7 @@ class NanoleafBridge:
                 retain=True,
             )
 
-        self.publish_global_attributes()
+        self.publish_global_attributes(force=True)
 
         print(
             f"Published MQTT discovery for {len(self.panels)} panels, "
@@ -2766,14 +2747,7 @@ class NanoleafBridge:
         )
 
     def publish_all_states(self):
-        for panel_id in self.panel_ids:
-            self.publish_panel_state(panel_id)
-
-        for zone in self.zones:
-            self.publish_zone_state(zone)
-
-        self.publish_whole_state()
-        self.publish_framebuffer_json()
+        self.publish_changes(set(self.panel_ids))
         self.schedule_preview_publish()
 
     def state_for_mqtt(self, state: dict) -> dict:
@@ -3023,7 +2997,7 @@ class NanoleafBridge:
             retain=True,
         )
 
-    def publish_global_attributes(self):
+    def publish_global_attributes(self, force=False):
         with self.lock:
             attrs = {
                 "nanoleaf_global_power": self.device_power_on,
@@ -3078,11 +3052,10 @@ class NanoleafBridge:
                 "painter_brush_command_topic": f"{BASE_TOPIC}/brush/set",
             }
 
-        self.client.publish(
-            f"{BASE_TOPIC}/attributes",
-            json.dumps(attrs),
-            retain=True,
-        )
+        with self.publish_lock:
+            if force or self.last_attributes != attrs:
+                self.client.publish(f"{BASE_TOPIC}/attributes", json.dumps(attrs), retain=True)
+                self.last_attributes = attrs
 
 
 # ----------------------------
@@ -3123,6 +3096,7 @@ def main():
         print("No configured zones; only All Panels and individual panel lights will be exposed")
 
     bridge = NanoleafBridge(panels, zones=zones)
+
     def terminate(signum, frame):
         raise KeyboardInterrupt
 
